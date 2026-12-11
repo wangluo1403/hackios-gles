@@ -212,16 +212,26 @@ jobs:
           # 不加 -dead_strip：gInterposers 是个没人引用的 static 数组，ld64 的
           # 死代码分析会把它所在的 __DATA,__interpose 段判为 dead 而整段删掉，
           # 结果就是 shim 编出来了但一条 interpose 都不生效，且运行时毫无报错。
-          clang -arch arm64 -miphoneos-version-min=15.0 \
-                -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib \
-                -o "$PKG/libannibale-gles.dylib" \
-                "$GITHUB_WORKSPACE/AnnibaleGLES.m" \
-                -framework Foundation -framework OpenGLES -lz \
-                -Wl,-install_name,/annibale/lib/libannibale-gles.dylib
+          # 必须打 FAT(arm64+arm64e) + ad-hoc 签名：
+          # 系统进程（SpringBoard/audiomxd…）是 arm64e，Phira 是 arm64。
+          # dyld 对架构不符或未签名的注入 dylib 静默拒载（0 日志）。
+          for ARCH in arm64 arm64e; do
+            clang -arch "$ARCH" -miphoneos-version-min=15.0 \
+                  -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib \
+                  -o "$PKG/shim-$ARCH.dylib" \
+                  "$GITHUB_WORKSPACE/AnnibaleGLES.m" \
+                  -framework Foundation -framework OpenGLES -lz \
+                  -Wl,-install_name,/annibale/lib/libannibale-gles.dylib
+          done
+          lipo -create "$PKG/shim-arm64.dylib" "$PKG/shim-arm64e.dylib" \
+               -output "$PKG/libannibale-gles.dylib"
+          # ad-hoc 签名（FAT 整体签一次）——没有 LC_CODE_SIGNATURE dyld 直接拒
+          codesign -s - --force "$PKG/libannibale-gles.dylib"
 
           echo "--- shim ---"
           ls -lh "$PKG/libannibale-gles.dylib"
           lipo -info "$PKG/libannibale-gles.dylib"
+          codesign -dvv "$PKG/libannibale-gles.dylib" 2>&1 | head -5
           otool -L "$PKG/libannibale-gles.dylib"
 
       - name: 自检
@@ -257,31 +267,51 @@ jobs:
             echo "  [ok] 无 EAGL 静态导入，运行时 objc_getClass 解析"
           fi
 
-          echo "===== 3. __interpose 表必须存在且条目数 = 79 ====="
+          echo "===== 3. FAT 双架构 + __interpose 79 条 + 代码签名 ====="
           python3 - "$SHIM" <<'PYEOF'
           import struct, sys
           d = open(sys.argv[1], 'rb').read()
-          assert struct.unpack_from('<I', d, 0)[0] == 0xFEEDFACF, '不是 64 位 Mach-O'
-          ncmds, sizeofcmds = struct.unpack_from('<II', d, 16)
-          off = 32
-          found = 0
-          for _ in range(ncmds):
-              cmd, cs = struct.unpack_from('<II', d, off)
-              if cmd == 0x19:                       # LC_SEGMENT_64
-                  seg = d[off+8:off+24].split(b'\x00')[0].decode()
-                  nsects, = struct.unpack_from('<I', d, off+64)
-                  so = off + 72
-                  for _ in range(nsects):
-                      sn = d[so:so+16].split(b'\x00')[0].decode()
-                      size, = struct.unpack_from('<Q', d, so+40)
-                      if sn == '__interpose':
-                          found = size // 16            # 每条 2 个指针
-                          print('  %s,__interpose  %d 字节 -> %d 条' % (seg, size, found))
-                      so += 80
-              off += cs
-          assert found > 0, 'shim 里没有 __interpose 段'
-          assert found == 79, '__interpose 应为 79 条，实际 %d 条' % found
-          print('  [ok] 79 条 interpose 对')
+          magic, = struct.unpack_from('<I', d, 0)
+          slices = []
+          if magic in (0xCAFEBABE, 0xBEBAFECA):
+              endian = '>' if magic == 0xCAFEBABE else '<'
+              narch, = struct.unpack_from(endian + 'I', d, 4)
+              for i in range(narch):
+                  ct, sub, off, sz, _ = struct.unpack_from(endian + 'IIIII', d, 8 + i * 20)
+                  arch = {0x0100000c: 'arm64'}.get(ct, hex(ct))
+                  if sub == 2 or sub == 0x80000002:
+                      arch = 'arm64e'
+                  slices.append((arch, d[off:off + sz]))
+          else:
+              assert magic == 0xFEEDFACF, '不是 Mach-O 也不是 FAT'
+              slices.append(('thin', d))
+          names = [a for a, _ in slices]
+          print('  切片:', names)
+          assert 'arm64' in names, '缺 arm64 切片（Phira 需要）'
+          assert 'arm64e' in names, '缺 arm64e 切片（系统进程需要）'
+          for arch, sd in slices:
+              ncmds, = struct.unpack_from('<I', sd, 16)
+              off = 32
+              found = 0
+              signed = False
+              for _ in range(ncmds):
+                  cmd, cs = struct.unpack_from('<II', sd, off)
+                  if cmd == 0x19:                   # LC_SEGMENT_64
+                      nsects, = struct.unpack_from('<I', sd, off + 64)
+                      so = off + 72
+                      for _ in range(nsects):
+                          sn = sd[so:so + 16].split(b'\x00')[0].decode()
+                          size, = struct.unpack_from('<Q', sd, so + 40)
+                          if sn == '__interpose':
+                              found = size // 16
+                          so += 80
+                  if cmd == 0x1D:                   # LC_CODE_SIGNATURE
+                      signed = True
+                  off += cs
+              print('  %s: interpose %d 条, LC_CODE_SIGNATURE %s' % (arch, found, '有' if signed else '无'))
+              assert found == 79, '%s __interpose 应为 79 条，实际 %d' % (arch, found)
+              assert signed, '%s 缺 LC_CODE_SIGNATURE（dyld 会静默拒载）' % arch
+          print('  [ok] 双架构 + 79 条 interpose + 已签名')
           PYEOF
 
           echo "===== 4. shim 依赖必须包含 OpenGLES 与 libz ====="
@@ -292,9 +322,9 @@ jobs:
             || { echo "  [缺] 没链 libz"; MISSING=$((MISSING+1)); }
 
           echo "===== 5. install_name 必须是 /annibale/lib/ ====="
-          INAME=$(printf '%s\n' "$DEPS" | sed -n 2p)
+          INAME=$(otool -D "$SHIM" | sed -n 2p)
           printf '%s\n' "$INAME" | grep -q '/annibale/lib/libannibale-gles.dylib' \
-            && echo "  [ok] install_name 正确" \
+            && echo "  [ok] install_name 正确: $INAME" \
             || { echo "  [错] install_name 不对: $INAME"; MISSING=$((MISSING+1)); }
 
           echo "===== 6. 体积预算（root.apfs 扩到 6656 块 = 26 MiB，余量约 5 MiB）====="
