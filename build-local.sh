@@ -38,6 +38,7 @@ gn gen out/ios --args='
   target_os="ios"
   target_cpu="arm64"
   target_environment="device"
+  ios_enable_code_signing=false
   is_debug=false
   is_official_build=true
   is_component_build=false
