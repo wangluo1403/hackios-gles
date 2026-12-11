@@ -12,8 +12,9 @@ ci.py —— 驱动 GitHub Actions 编译 ANGLE + EAGLShim，并把产物回收�
   python ci.py trigger          # 手动触发一次构建
   python ci.py status           # 看当前运行状态与最后执行的步骤
   python ci.py logs             # 拉取失败时的完整日志（只打印末尾）
-  python ci.py fetch            # 下载产物 Frameworks.tgz 到当前目录
-  python ci.py all              # trigger + 等待 + fetch + 打包 IPA
+  python ci.py fetch            # 下载产物到当前目录
+  python ci.py install          # 装进系统盘目录树并重建 boot-ios.img
+  python ci.py all              # trigger + 等待 + fetch + install
   python ci.py all --ipa D:/k90/share/Phira-v0.6.7.ipa
 
 凭据：
@@ -34,7 +35,7 @@ import zipfile
 OWNER = "wangluo1403"
 REPO = "hackios-gles"
 WORKFLOW = "build-gles.yml"
-ARTIFACT = "OpenGLES-dylib-ios-arm64"
+ARTIFACT = "annibale-gles"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 API = "https://api.github.com"
@@ -176,45 +177,52 @@ def dump_logs(run_id, tail=200):
 
 
 def fetch_artifact(dest_dir=HERE):
+    """下载 CI 产物（libannibale-gles.dylib + annibale-gles.bin）到 dest_dir。"""
     d = api_json(repo_path("/actions/artifacts?per_page=20"))
     arts = [a for a in d.get("artifacts", []) if a["name"] == ARTIFACT and not a.get("expired")]
     if not arts:
         sys.exit("没有可用的产物 %s" % ARTIFACT)
     art = max(arts, key=lambda a: a["created_at"])
     print("产物 id=%s  size=%d  created=%s" % (art["id"], art["size_in_bytes"], art["created_at"]))
+
     zp = os.path.join(dest_dir, "_artifact.zip")
     curl(API + repo_path("/actions/artifacts/%d/zip" % art["id"]), out=zp, auth=True)
-    # Actions 的产物本身是 zip，里面装着 Frameworks.tgz（framework 目录不能直接
-    # 用 zip 传，软链和权限位会丢）
+
+    want = ("libannibale-gles.dylib", "annibale-gles.bin")
+    got = {}
     with zipfile.ZipFile(zp) as z:
         for name in z.namelist():
-            if name.endswith("Frameworks.tgz"):
-                target = os.path.join(dest_dir, "Frameworks.tgz")
+            base = os.path.basename(name)
+            if base in want:
+                target = os.path.join(dest_dir, base)
                 with open(target, "wb") as f:
                     f.write(z.read(name))
-                print("已保存 %s (%d 字节)" % (target, os.path.getsize(target)))
-                os.remove(zp)
-                return target
-    sys.exit("压缩包里没有 Frameworks.tgz")
+                got[base] = os.path.getsize(target)
+                print("已保存 %-26s %8d 字节" % (base, got[base]))
+    os.remove(zp)
+
+    missing = [w for w in want if w not in got]
+    if missing:
+        sys.exit("压缩包里缺少 %s" % ", ".join(missing))
+    total = sum(got.values())
+    print("合计 %d 字节（%.2f MiB），系统盘空闲约 1.14 MiB" % (total, total / 1048576.0))
+    return got
 
 
-def patch_ipa(frameworks_tar, ipa, out=None):
-    out = out or os.path.join(os.path.dirname(ipa) or ".", "Phira-gles.ipa")
-    cmd = [sys.executable, os.path.join(HERE, "patch_phira.py"),
-           "--ipa", ipa, "--frameworks-tar", frameworks_tar, "--out", out]
+def install_system(files=None):
+    """把两个产物装进系统盘目录树并重建 boot-ios.img。"""
+    cmd = [sys.executable, os.path.join(HERE, "install_into_root.py"),
+           "--dylib", os.path.join(HERE, "libannibale-gles.dylib"),
+           "--bin", os.path.join(HERE, "annibale-gles.bin")]
     print("执行:", " ".join(cmd))
     p = subprocess.run(cmd)
     if p.returncode != 0:
-        sys.exit("打包失败（退出码 %d）" % p.returncode)
-    print("完成:", out)
-    return out
+        sys.exit("装机失败（退出码 %d）" % p.returncode)
 
-
-# --------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["trigger", "status", "wait", "logs", "fetch", "all"])
+    ap.add_argument("cmd", choices=["trigger", "status", "wait", "logs", "fetch", "install", "all"])
     ap.add_argument("--ipa", default="D:/k90/share/Phira-v0.6.7.ipa")
     ap.add_argument("--out", default=None)
     ap.add_argument("--timeout", type=int, default=90, help="等待分钟数")
@@ -239,14 +247,16 @@ def main():
     elif args.cmd == "fetch":
         fetch_artifact()
 
+    elif args.cmd == "install":
+        install_system()
+
     elif args.cmd == "all":
         r = wait_run(trigger(), args.timeout)
         if r.get("conclusion") != "success":
             print("\n构建未成功，抓日志尾部：")
             dump_logs(r["id"], tail=120)
             sys.exit(1)
-        tgz = fetch_artifact()
-        patch_ipa(tgz, args.ipa, args.out)
+        install_system(fetch_artifact())
 
 
 if __name__ == "__main__":

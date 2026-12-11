@@ -117,10 +117,11 @@ jobs:
           export PATH="$HOME/depot_tools:$PATH"
           cd "$HOME/angle"
           ninja -C out/ios libGLESv2 libEGL
-          # iOS 上产出的是 .framework 而不是 .a，别写 ls *.a
+          # is_component_build=false 时产出裸 .dylib（component build 才是 .framework），
+          # 两种布局都认，别写死一种
           echo "--- 产物 ---"
-          ls -d out/ios/*.framework
-          ls -lh out/ios/*.framework/lib*
+          ls -lh out/ios/libEGL* out/ios/libGLESv2* 2>/dev/null || true
+          ls -d out/ios/*.framework 2>/dev/null || true
 
       - name: 打包 ANGLE 并压缩
         run: |
@@ -130,10 +131,19 @@ jobs:
           rm -rf "$PKG"
           mkdir -p "$PKG"
 
-          # iOS framework 是扁平结构，但万一有 Versions/ 软链，-L 解引用后
-          # 在 Windows 侧解包才不会因为建不了软链而失败。
-          cp -RL "$ANGLE/libEGL.framework/libEGL"       "$PKG/libEGL.dylib"
-          cp -RL "$ANGLE/libGLESv2.framework/libGLESv2" "$PKG/libGLESv2.dylib"
+          # 兼容两种产物布局：裸 .dylib 或 .framework（含 Versions/ 软链时 -L 解引用）
+          pick() {  # $1=basename like libEGL
+            local n=$1
+            if [ -f "$ANGLE/$n.dylib" ]; then
+              cp -L "$ANGLE/$n.dylib" "$PKG/$n.dylib"
+            elif [ -f "$ANGLE/$n.framework/$n" ]; then
+              cp -RL "$ANGLE/$n.framework/$n" "$PKG/$n.dylib"
+            else
+              echo "找不到 $n 产物"; ls -la "$ANGLE" | head -30; exit 1
+            fi
+          }
+          pick libEGL
+          pick libGLESv2
           chmod 0755 "$PKG"/*.dylib
 
           # install_name 必须和 shim 解压后的真实路径逐字一致。用
@@ -143,17 +153,23 @@ jobs:
           install_name_tool -id "$DEST/libEGL.dylib"    "$PKG/libEGL.dylib"
           install_name_tool -id "$DEST/libGLESv2.dylib" "$PKG/libGLESv2.dylib"
 
-          # ANGLE 内部用 @rpath 互相引用，从 /private/var/tmp dlopen 时
-          # @rpath 里没有那个目录，必须改成绝对路径。
+          # ANGLE 内部互引可能用 @rpath/...framework/... 或 @rpath/...dylib 两种写法，
+          # 从 /private/var/tmp dlopen 时 @rpath 无此目录，全部改绝对路径。
+          # 按目标库名归一：任何含 libEGL 的引用 -> $DEST/libEGL.dylib，libGLESv2 同理。
           for f in "$PKG/libEGL.dylib" "$PKG/libGLESv2.dylib"; do
-            install_name_tool -change @rpath/libEGL.framework/libEGL \
-                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
-            install_name_tool -change @rpath/libGLESv2.framework/libGLESv2 \
-                              "$DEST/libGLESv2.dylib" "$f" 2>/dev/null || true
-            install_name_tool -change @loader_path/libEGL.framework/libEGL \
-                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
-            install_name_tool -change @executable_path/Frameworks/libEGL.framework/libEGL \
-                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
+            otool -L "$f" | awk 'NR>1 {print $1}' | while read -r dep; do
+              case "$dep" in
+                libEGL*)    install_name_tool -change "$dep" "$DEST/libEGL.dylib" "$f" ;;
+                libGLESv2*) install_name_tool -change "$dep" "$DEST/libGLESv2.dylib" "$f" ;;
+                @rpath/*|@loader_path/*|@executable_path/*)
+                  base=$(basename "$dep")
+                  case "$base" in
+                    libEGL)    install_name_tool -change "$dep" "$DEST/libEGL.dylib" "$f" ;;
+                    libGLESv2) install_name_tool -change "$dep" "$DEST/libGLESv2.dylib" "$f" ;;
+                    *) echo "  跳过未识别引用: $dep" ;;
+                  esac ;;
+              esac
+            done
           done
 
           echo "--- 依赖检查 ---"
