@@ -7,6 +7,13 @@ name: build-gles-for-hackios
 
 on:
   push:
+    # 只在这些文件变化时才重建，避免改文档也触发一次 30 分钟的 macOS 编译
+    paths:
+      - 'EAGLShim.m'
+      - 'patch_phira.py'
+      - 'build-local.sh'
+      - 'angle-pin.txt'
+      - '.github/workflows/build-gles.yml'
   workflow_dispatch:
 
 jobs:

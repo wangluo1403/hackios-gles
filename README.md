@@ -71,12 +71,18 @@ Adreno 830
 
 ### 1. 编译（必须 macOS）
 
-ANGLE 只能用 Xcode 编，本机 Windows 做不了。两条路：
+ANGLE 只能用 Xcode 编，本机 Windows 做不了。仓库已经建好：
+**https://github.com/wangluo1403/hackios-gles**
 
-**A. GitHub Actions（推荐）**
+**A. 一条命令跑完（推荐）**
 
-把本目录推到一个 GitHub 仓库，`.github/workflows/build-gles.yml` 会在
-`macos-14` 上自动编出 `OpenGLES.dylib`，从 Actions 页面的 artifact 下载。
+```bash
+python ci.py all            # 触发 → 等 → 下载 → 打包 IPA
+python ci.py status         # 看跑到哪一步
+python ci.py logs           # 失败时拉日志
+```
+
+`ci.py` 自动从 git credential store 取 token，不需要手工填。
 
 **B. 本地 macOS**
 
@@ -87,6 +93,13 @@ bash build-local.sh
 ```
 
 首次 `gclient sync` 会拉几 GB，编译约 10–20 分钟。
+
+> **踩过的坑**：workflow 原本写 `runs-on: macos-14`，结果是**任务 3 秒内被
+> cancelled、一个步骤都不跑**（`conclusion: cancelled`、`steps: 0`、`runner_name: ""`）。
+> 原因不是账号权限，而是 **`macos-14` 镜像已被 GitHub 下线**。改 `macos-latest`
+> 后立刻正常（当前映射到 `macos-26-arm64`，macOS 26.7.2）。判断方法：
+> 同一份 workflow 里 ubuntu 和 macos-latest 都成功、只有 macos-14 被取消，
+> 就是标签问题而不是额度问题。
 
 ### 2. 打进 IPA（Windows 原生）
 
@@ -150,6 +163,7 @@ IPA 是独立文件，装坏了直接装回原版 `Phira-v0.6.7.ipa` 即可，�
 | 文件 | 作用 |
 |---|---|
 | `EAGLShim.m` | EAGLContext / EAGLSharegroup 实现，映射到 ANGLE EGL(pbuffer) |
+| `ci.py` | 驱动 GitHub Actions：触发 / 等待 / 下载产物 / 打包 IPA |
 | `build-local.sh` | macOS 本地构建 |
 | `.github/workflows/build-gles.yml` | CI 构建，含 79 个符号的自检 |
 | `patch_phira.py` | Windows 原生改写 Mach-O dylib 引用 + 注入 + 重打包 |
