@@ -11,7 +11,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    # macos-14 镜像已被 GitHub 下线（任务会 3 秒内被 cancelled），改用 macos-latest
+    runs-on: macos-latest
     timeout-minutes: 120
 
     steps:
