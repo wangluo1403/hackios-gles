@@ -170,12 +170,87 @@ static struct {
 static void *gAngleGLES = NULL;   // libGLESv2 handle
 static void *gAngleEGL = NULL;    // libEGL handle
 
-#define GLES_DIR      "/private/var/tmp/annibale-gles"
-#define GLES_EGL      GLES_DIR "/libEGL.dylib"
-#define GLES_GLESV2   GLES_DIR "/libGLESv2.dylib"
 #define GLES_BIN      "/annibale/lib/annibale-gles.bin"
 
-// app 进程的 NSLog 进不了内核日志通道，诊断信息必须落盘。
+// ---------------------------------------------------------------------------
+// 落盘位置必须是本进程能写的地方
+//
+// /private/var/tmp 是 1777，看上去人人可写，但第三方 App 跑在容器沙盒里，
+// file-write* 只放行自己的容器（$HOME）—— 上一轮 status.log 一个字节都没写出来
+// 就是这个原因，而不是注入失败。所以目录改成 $HOME/Library/Caches/annibale-gles，
+// 沙盒必然放行；取不到 HOME 才退回 /private/var/tmp（对 SpringBoard 这类
+// 非沙盒进程仍然有效）。
+//
+// ANGLE 的两个 dylib 也必须解到这个目录再 dlopen：dlopen 读文件同样受沙盒约束。
+// ---------------------------------------------------------------------------
+static char gGlesDir[512];
+static char gGlesEGL[576];
+static char gGlesGLESv2[576];
+static char gGlesLog[576];
+
+// 逐级 mkdir（父目录不存在时 mkdir 会 ENOENT）
+static void mkdirP(const char *path) {
+    char tmp[512];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) {
+        return;
+    }
+    memcpy(tmp, path, n + 1);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            (void)mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static int dirWritable(const char *dir) {
+    char probe[576];
+    int m = snprintf(probe, sizeof(probe), "%s/.wtest", dir);
+    if (m <= 0 || (size_t)m >= sizeof(probe)) {
+        return 0;
+    }
+    int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return 0;
+    }
+    close(fd);
+    unlink(probe);
+    return 1;
+}
+
+static void glesPaths(void) {
+    if (gGlesDir[0] != '\0') {
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] == '/') {
+        char cand[512];
+        int m = snprintf(cand, sizeof(cand), "%s/Library/Caches/annibale-gles", home);
+        if (m > 0 && (size_t)m < sizeof(cand)) {
+            mkdirP(cand);
+            if (dirWritable(cand)) {
+                memcpy(gGlesDir, cand, (size_t)m + 1);
+            }
+        }
+    }
+    if (gGlesDir[0] == '\0') {
+        const char *fb = "/private/var/tmp/annibale-gles";
+        mkdirP(fb);
+        memcpy(gGlesDir, fb, strlen(fb) + 1);
+    }
+    snprintf(gGlesEGL, sizeof(gGlesEGL), "%s/libEGL.dylib", gGlesDir);
+    snprintf(gGlesGLESv2, sizeof(gGlesGLESv2), "%s/libGLESv2.dylib", gGlesDir);
+    snprintf(gGlesLog, sizeof(gGlesLog), "%s/status.log", gGlesDir);
+}
+
+// 三条通道一起打：
+//   stderr —— 内核日志会以 "say <pid> <name>: ..." 收进 log，主机直接能看，
+//             MeloX 这类第三方 App 的日志就是这么出来的，不依赖沙盒；
+//   NSLog  —— 平台进程（SpringBoard）走这条；
+//   文件   —— 细节多、行数多的时候留给主机拉取。
 static void aglog_write(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -184,17 +259,17 @@ static void aglog_write(const char *fmt, ...) {
     va_end(ap);
     if (n < 0) return;
     if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    fprintf(stderr, "[AGLES %d] %s\n", (int)getpid(), buf);
+    fflush(stderr);
     NSLog(@"[AGLES] %s", buf);
+    glesPaths();
     static int fd = -2;
     if (fd == -2) {
-        fd = open(GLES_DIR "/status.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
-        if (fd < 0) {
-            fd = open("/private/var/tmp/agles-status.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
-        }
+        fd = open(gGlesLog, O_WRONLY | O_APPEND | O_CREAT, 0644);
     }
     if (fd >= 0) {
         char line[1152];
-        int m = snprintf(line, sizeof(line), "[AGLES] %s\n", buf);
+        int m = snprintf(line, sizeof(line), "[AGLES %d] %s\n", (int)getpid(), buf);
         if (m > 0) (void)write(fd, line, (size_t)m);
     }
 }
@@ -343,17 +418,17 @@ static int unpackAngle(void) {
         return 0;
     }
 
-    mkdir(GLES_DIR, 0755);
+    mkdirP(gGlesDir);
 
     // 快速路径：两个文件都已存在且非空就认为解压过了
     struct stat st;
-    if (stat(GLES_EGL, &st) == 0 && st.st_size > 0 &&
-        stat(GLES_GLESV2, &st) == 0 && st.st_size > 0) {
+    if (stat(gGlesEGL, &st) == 0 && st.st_size > 0 &&
+        stat(gGlesGLESv2, &st) == 0 && st.st_size > 0) {
         free(blob);
         return 1;
     }
 
-    int ok = inflateTo(p0, len0, GLES_EGL) && inflateTo(p1, len1, GLES_GLESV2);
+    int ok = inflateTo(p0, len0, gGlesEGL) && inflateTo(p1, len1, gGlesGLESv2);
     free(blob);
     if (!ok) {
         AGLOG("解压失败");
@@ -371,12 +446,12 @@ static int loadAngle(void) {
         return 0;
     }
 
-    gAngleEGL = dlopen(GLES_EGL, RTLD_NOW | RTLD_GLOBAL);
+    gAngleEGL = dlopen(gGlesEGL, RTLD_NOW | RTLD_GLOBAL);
     if (gAngleEGL == NULL) {
         AGLOG("dlopen libEGL 失败: %s", dlerror());
         return 0;
     }
-    gAngleGLES = dlopen(GLES_GLESV2, RTLD_NOW | RTLD_GLOBAL);
+    gAngleGLES = dlopen(gGlesGLESv2, RTLD_NOW | RTLD_GLOBAL);
     if (gAngleGLES == NULL) {
         AGLOG("dlopen libGLESv2 失败: %s", dlerror());
         return 0;
@@ -405,7 +480,7 @@ static int loadAngle(void) {
     // 漏了它会让所有 EGL 路径直接短路，且日志只说"拿不到 display"，
     // 极难定位。
     gEGL.ready = 1;
-    AGLOG("ANGLE 已加载（%s）", GLES_GLESV2);
+    AGLOG("ANGLE 已加载（%s）", gGlesGLESv2);
     return 1;
 }
 
@@ -885,7 +960,7 @@ __attribute__((constructor))
 static void annibaleGLESInit(void) {
     // 无条件打点：先证明 dylib 被注入了（若连这行都没有，是内核注入/加载问题，
     // 与门控无关）。只注入少数命名进程时日志量可忽略。
-    AGLOG("load probe in %s", getprogname());
+    AGLOG("load probe in %s pid=%d", getprogname(), (int)getpid());
 
     // 只有真正用 GLES 的进程才值得付解压的代价。注入是全局的（inject.conf），
     // 但绝大多数进程根本不碰 GL，不能让它为一次 50 ms 的解压买单。
@@ -894,7 +969,8 @@ static void annibaleGLESInit(void) {
         return;
     }
 
-    AGLOG("shim r3 构建于 %s %s 进程 %s", __DATE__, __TIME__, getprogname());
+    AGLOG("shim r4 构建于 %s %s 进程 %s dir=%s", __DATE__, __TIME__,
+          getprogname(), gGlesDir);
     if (!loadAngle()) {
         AGLOG("ANGLE 不可用，GLES 保持原样（应用会黑屏）");
         return;

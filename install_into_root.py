@@ -34,6 +34,9 @@ LOADER_SHELL = "/mnt/c/Users/ruiru/WorkBuddy/2026-12-11-03-22-22/work/hackios-k9
 
 VOLUME = "annibale"
 BLOCKS = 6656                # 26 MiB：现用 5053/5467 块，新文件约 +460 块
+# 工厂 WiFi MAC（来自原始镜像 cmdline，assemble.py export_wifi_mac 同源）。
+# ath12k 固件无内置 MAC，boot-arg 丢了 WiFi 就起不来。
+WIFI_MAC = "1c:2a:b0:6b:7e:4c"
 # 本轮诊断：只用完整进程名，隔离单字母匹配是否生效/是否引发音频回归。
 # （内核 strncmp 前缀匹配语义未在真机证实；字母方案待本轮日志确认后再恢复。）
 INJECT_LINE = ("/annibale/lib/libannibale-gles.dylib "
@@ -97,8 +100,13 @@ echo "== 5. 完整性抽查 =="
 "$T" cat /tmp/root-gles.apfs lib/libannibaleair.dylib | sha256sum
 
 echo "== 6. XNUP payload =="
+# wifi_mac 必须传：K90 的 ath12k 固件不带 MAC（its address 00:00:00:00:00:00），
+# 丢了这个 boot-arg 驱动会 "NO ADDRESS → 下电"，WiFi 直接起不来。
+printf '%s\n' "{wifi_mac}" > /tmp/wifi_mac.txt
 python3 "{mkstandalone}" --kernel "{kernel}" --ramdisk /tmp/root-gles.apfs \
-    --boot-image "{flashboot}" -o /tmp/payload-gles.bin --no-lz4
+    --boot-image "{flashboot}" --wifi-mac-file /tmp/wifi_mac.txt \
+    -o /tmp/payload-gles.bin --no-lz4
+grep -a -o 'wifi_mac=[0-9a-f:]*' /tmp/payload-gles.bin | head -1
 
 echo "== 7. 重封 boot-ios.img =="
 python3 "{reseal}" "{loader_shell}" /tmp/payload-gles.bin -o /tmp/boot-ios-gles.img
@@ -139,6 +147,7 @@ def main():
         inject_line=INJECT_LINE, mkapfs=MKA, mkstandalone=MKSA,
         kernel=KERNEL, flashboot=FLASHBOOT, reseal=RESEAL,
         loader_shell=LOADER_SHELL, volume=VOLUME, blocks=args.blocks,
+        wifi_mac=WIFI_MAC,
     )
     print("== 开始装机 ==")
     wsl(script)
