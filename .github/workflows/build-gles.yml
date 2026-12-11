@@ -50,9 +50,15 @@ jobs:
             git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
           fi
           echo "$HOME/depot_tools" >> "$GITHUB_PATH"
-          # CI 上不要每次自动更新 depot_tools，省时间也避免中途自更新失败
-          echo "DEPOT_TOOLS_UPDATE=0" >> "$GITHUB_ENV"
           echo "DEPOT_TOOLS_METRICS=0" >> "$GITHUB_ENV"
+
+          # 关键：depot_tools 首次使用必须 bootstrap（通过 CIPD 装 python3 和 gn）。
+          # 不 bootstrap 时 `gn` 会直接报
+          #   python3_bin_reldir.txt not found. need to initialize depot_tools ...
+          # 之前设了 DEPOT_TOOLS_UPDATE=0 把这步自动更新关掉，正好把 bootstrap 也挡了。
+          cd "$HOME/depot_tools"
+          ./ensure_bootstrap || ./update_depot_tools || true
+          ls -l python3_bin_reldir.txt 2>/dev/null || echo "警告：bootstrap 未生成 python3_bin_reldir.txt"
 
       - name: 同步 ANGLE 源码与依赖
         run: |
@@ -66,7 +72,8 @@ jobs:
 
           # 可选：固定到某个已知能编 iOS 的提交（angle-pin.txt 非空时生效）
           if [ -f "$GITHUB_WORKSPACE/angle-pin.txt" ]; then
-            PIN=$(tr -d ' \r\n' < "$GITHUB_WORKSPACE/angle-pin.txt")
+            # 只取非注释行，否则注释文字会被当成 ref 传给 git
+            PIN=$(grep -v '^[[:space:]]*#' "$GITHUB_WORKSPACE/angle-pin.txt" | tr -d ' \r\n' || true)
             if [ -n "$PIN" ]; then
               git fetch --depth 1 origin "$PIN" || true
               git checkout "$PIN" || echo "pin 拉不到，用默认分支继续"
@@ -89,7 +96,14 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
           cd "$HOME/angle"
-          gn gen out/ios --args='
+          # depot_tools 的 gn 是包装脚本，依赖 bootstrap；起不来时退回 ANGLE 自带的 gn
+          GN=$(command -v gn || true)
+          if [ -z "$GN" ] || ! "$GN" --version >/dev/null 2>&1; then
+            GN="$HOME/angle/buildtools/mac/gn"
+            echo "改用 ANGLE 自带 gn: $GN"
+          fi
+          "$GN" --version
+          "$GN" gen out/ios --args='
             target_os="ios"
             target_cpu="arm64"
             is_debug=false
@@ -107,7 +121,8 @@ jobs:
             ios_deployment_target="15.0"
             use_xcode_clang=true
           '
-          gn args out/ios --list=angle_enable_metal --short
+          echo "--- 生效的 args ---"
+          cat out/ios/args.gn
 
       - name: 编译 ANGLE 静态库
         run: |
