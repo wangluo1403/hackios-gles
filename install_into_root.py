@@ -34,10 +34,10 @@ LOADER_SHELL = "/mnt/c/Users/ruiru/WorkBuddy/2026-12-11-03-22-22/work/hackios-k9
 
 VOLUME = "annibale"
 BLOCKS = 6656                # 26 MiB：现用 5053/5467 块，新文件约 +460 块
+# 本轮诊断：只用完整进程名，隔离单字母匹配是否生效/是否引发音频回归。
+# （内核 strncmp 前缀匹配语义未在真机证实；字母方案待本轮日志确认后再恢复。）
 INJECT_LINE = ("/annibale/lib/libannibale-gles.dylib "
-               "a b c d e f g h i j k l m n o p q r s t u v w x y z "
-               "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z "
-               "0 1 2 3 4 5 6 7 8 9 Phira")
+               "SpringBoard phira-main Phira")
 
 
 def wp(path):

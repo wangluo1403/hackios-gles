@@ -848,9 +848,14 @@ static int mainExecutableLinksGLES(void) {
 
 __attribute__((constructor))
 static void annibaleGLESInit(void) {
+    // 无条件打点：先证明 dylib 被注入了（若连这行都没有，是内核注入/加载问题，
+    // 与门控无关）。只注入少数命名进程时日志量可忽略。
+    AGLOG("load probe in %s", getprogname());
+
     // 只有真正用 GLES 的进程才值得付解压的代价。注入是全局的（inject.conf），
     // 但绝大多数进程根本不碰 GL，不能让它为一次 50 ms 的解压买单。
     if (!mainExecutableLinksGLES()) {
+        AGLOG("gate=0 skip %s", getprogname());
         return;
     }
 
