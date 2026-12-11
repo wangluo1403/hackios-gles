@@ -136,6 +136,10 @@ typedef unsigned int EGLenum;
 #define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
 #define EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE 0x3209
 #define EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE 0x320A
+#define EGL_IOSURFACE_ANGLE 0x3454
+#define EGL_IOSURFACE_PLANE_ANGLE 0x345A
+#define EGL_TEXTURE_TYPE_ANGLE 0x345B
+#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE 0x345C
 
 typedef EGLDisplay (*PFN_eglGetPlatformDisplay)(EGLenum, void *, const EGLint *);
 typedef EGLDisplay (*PFN_eglGetDisplay)(void *);
@@ -143,6 +147,7 @@ typedef EGLBoolean (*PFN_eglInitialize)(EGLDisplay, EGLint *, EGLint *);
 typedef EGLBoolean (*PFN_eglChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
 typedef EGLContext (*PFN_eglCreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
 typedef EGLSurface (*PFN_eglCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *);
+typedef EGLSurface (*PFN_eglCreatePbufferFromClientBuffer)(EGLDisplay, EGLenum, void *, EGLConfig, const EGLint *);
 typedef EGLBoolean (*PFN_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 typedef EGLBoolean (*PFN_eglSwapBuffers)(EGLDisplay, EGLSurface);
 typedef EGLBoolean (*PFN_eglDestroySurface)(EGLDisplay, EGLSurface);
@@ -158,6 +163,7 @@ static struct {
     PFN_eglChooseConfig eglChooseConfig;
     PFN_eglCreateContext eglCreateContext;
     PFN_eglCreatePbufferSurface eglCreatePbufferSurface;
+    PFN_eglCreatePbufferFromClientBuffer eglCreatePbufferFromClientBuffer;
     PFN_eglMakeCurrent eglMakeCurrent;
     PFN_eglSwapBuffers eglSwapBuffers;
     PFN_eglDestroySurface eglDestroySurface;
@@ -469,6 +475,8 @@ static int loadAngle(void) {
     gEGL.eglDestroyContext = (PFN_eglDestroyContext)dlsym(gAngleEGL, "eglDestroyContext");
     gEGL.eglGetError = (PFN_eglGetError)dlsym(gAngleEGL, "eglGetError");
     gEGL.eglBindAPI = (PFN_eglBindAPI)dlsym(gAngleEGL, "eglBindAPI");
+    gEGL.eglCreatePbufferFromClientBuffer =
+        (PFN_eglCreatePbufferFromClientBuffer)dlsym(gAngleEGL, "eglCreatePbufferFromClientBuffer");
 
     if (gEGL.eglInitialize == NULL || gEGL.eglChooseConfig == NULL ||
         gEGL.eglCreateContext == NULL || gEGL.eglMakeCurrent == NULL) {
@@ -486,6 +494,74 @@ static int loadAngle(void) {
 
 // 79 个 GL 入口的转发层与 interpose 表（生成文件）
 #include "interpose_gen.h"
+
+// 不在 interpose 表里的两个入口（见 bindGL 注释）
+static void   (*p_glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = NULL;
+static GLenum (*p_glCheckFramebufferStatus)(GLenum) = NULL;
+
+// ---------------------------------------------------------------------------
+// IOSurface：把 ANGLE 的画面送到屏幕上的唯一通路
+//
+// 系统 GLES 在这个移植里是空壳，CAEAGLLayer 拿不到真正的 drawable，所以
+// renderbufferStorage:fromDrawable: 无论怎么做都不会有画面。ANGLE 的 Metal
+// 后端实现了 EGL_ANGLE_iosurface_client_buffer（已在产物里确认
+// IOSurfaceSurfaceMtl.mm 被编进去），于是可以：
+//
+//   IOSurface( BGRA8 )  →  eglCreatePbufferFromClientBuffer(EGL_IOSURFACE_ANGLE)
+//                       →  eglMakeCurrent 的 drawable = framebuffer 0
+//                       →  CALayer.contents = IOSurface 直接合成上屏
+//
+// IOSurface.framework 是私有框架，公共 SDK 里没有 .tbd，只能 dlopen + dlsym。
+// ---------------------------------------------------------------------------
+typedef struct __IOSurface *IOSurfaceRef;
+static IOSurfaceRef (*pIOSurfaceCreate)(CFDictionaryRef) = NULL;
+static int (*pIOSurfaceLock)(IOSurfaceRef, uint32_t, uint32_t *) = NULL;
+static int (*pIOSurfaceUnlock)(IOSurfaceRef, uint32_t, uint32_t *) = NULL;
+
+static void loadIOSurface(void) {
+    if (pIOSurfaceCreate != NULL) {
+        return;
+    }
+    void *h = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface",
+                     RTLD_NOW | RTLD_GLOBAL);
+    if (h == NULL) {
+        AGLOG("IOSurface.framework 打不开: %s", dlerror());
+        return;
+    }
+    pIOSurfaceCreate = (IOSurfaceRef (*)(CFDictionaryRef))dlsym(h, "IOSurfaceCreate");
+    pIOSurfaceLock = (int (*)(IOSurfaceRef, uint32_t, uint32_t *))dlsym(h, "IOSurfaceLock");
+    pIOSurfaceUnlock = (int (*)(IOSurfaceRef, uint32_t, uint32_t *))dlsym(h, "IOSurfaceUnlock");
+    AGLOG("IOSurface 入口 create=%p lock=%p", pIOSurfaceCreate, pIOSurfaceLock);
+}
+
+static IOSurfaceRef makeSurface(int w, int h) {
+    loadIOSurface();
+    if (pIOSurfaceCreate == NULL) {
+        return NULL;
+    }
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (d == NULL) {
+        return NULL;
+    }
+#define PUTNUM(key, val)                                                        \
+    do {                                                                        \
+        CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8); \
+        CFNumberRef v = CFNumberCreate(NULL, kCFNumberIntType, &(int){val});     \
+        if (k && v) CFDictionarySetValue(d, k, v);                              \
+        if (k) CFRelease(k);                                                    \
+        if (v) CFRelease(v);                                                    \
+    } while (0)
+    PUTNUM("IOSurfaceWidth", w);
+    PUTNUM("IOSurfaceHeight", h);
+    PUTNUM("IOSurfaceBytesPerElement", 4);
+    PUTNUM("IOSurfaceBytesPerRow", w * 4);
+    PUTNUM("IOSurfacePixelFormat", 0x42475241);   // 'BGRA'
+#undef PUTNUM
+    IOSurfaceRef s = pIOSurfaceCreate(d);
+    CFRelease(d);
+    return s;
+}
 
 // 填 p_gl* 指针。必须在 app 代码跑之前完成。
 static int bindGL(void) {
@@ -574,6 +650,15 @@ static int bindGL(void) {
     BIND(glViewport);
 #undef BIND
 
+    // 这两个不在 __interpose 表里（Phira 没有直接导入 glRenderbufferStorage，
+    // 它靠 renderbufferStorage:fromDrawable: 给颜色缓冲分配存储 —— 正是我们要
+    // 补上的那一步）。直接从 ANGLE 取地址，不经过 interpose。
+    p_glRenderbufferStorage = (void (*)(GLenum, GLenum, GLsizei, GLsizei))
+        dlsym(gAngleGLES, "glRenderbufferStorage");
+    p_glCheckFramebufferStatus = (GLenum (*)(GLenum))
+        dlsym(gAngleGLES, "glCheckFramebufferStatus");
+    AGLOG("补入口 rbStorage=%p fbStatus=%p", p_glRenderbufferStorage, p_glCheckFramebufferStatus);
+
     int missing = 0;
 #define COUNT(name) if (p_##name == NULL) { missing++; }
     COUNT(glCreateShader);
@@ -603,6 +688,13 @@ typedef struct {
     int        width;
     int        height;
     int        valid;
+    // 上屏链路（见 IOSurface 段注释）
+    void      *ioSurface;      // IOSurfaceRef，__bridge_retained
+    void      *displayLayer;   // CALayer 子层，__bridge_retained
+    int        onScreen;       // 1 = surf 是 IOSurface 后备的，能上屏
+    int        rbLogged;
+    int        blitLogged;
+    int        presentLogged;
 } GLESState;
 
 static const void *kStateKey = &kStateKey;
@@ -804,13 +896,95 @@ static BOOL repl_setCurrentContext(id self, SEL _cmd, id context) {
     return makeCurrentOn(context, st) ? YES : NO;
 }
 
+// 把 IOSurface 挂到 drawable 上显示。
+//
+// 不能直接给 CAEAGLLayer 设 contents（它自己管 drawable，会盖掉），所以在它
+// 上面加一个等大的子层，contents 就是 IOSurface —— CoreAnimation 支持直接拿
+// IOSurface 当 contents，合成器每帧重新采样，不需要每帧拷贝。
+//
+// QuartzCore 用 NSClassFromString + objc_msgSend 访问，避免为了一个 CALayer
+// 去链 -framework QuartzCore（这个 shim 只需要这一个类）。
+static void attachDisplayLayer(GLESState *st, id drawable, id surface,
+                               int w, int h, CGFloat scale) {
+    if (st == NULL || drawable == nil || surface == NULL) {
+        return;
+    }
+    Class CALayerCls = NSClassFromString(@"CALayer");
+    if (CALayerCls == nil) {
+        AGLOG("没有 CALayer 类，无法上屏");
+        return;
+    }
+
+    id layer = nil;
+    if (st->displayLayer != NULL) {
+        layer = (__bridge id)st->displayLayer;
+    } else {
+        layer = ((id (*)(id, SEL))objc_msgSend)((id)CALayerCls, sel_registerName("layer"));
+        if (layer == nil) {
+            return;
+        }
+        st->displayLayer = (void *)CFBridgingRetain(layer);
+        // 尺寸用点（frame），contents 是像素，靠 contentsScale 对齐
+        CGRect frame = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
+        ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), frame);
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(layer, sel_registerName("setContentsScale:"), scale);
+        // resize：IOSurface 的像素尺寸 = bounds * scale，和层严丝合缝
+        id gravity = @"resize";
+        ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContentsGravity:"), gravity);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
+        ((void (*)(id, SEL, id))objc_msgSend)(drawable, sel_registerName("addSublayer:"), layer);
+        AGLOG("已挂上显示层 %dx%d @%.1fx（子层数见下一条日志）", w, h, (double)scale);
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), surface);
+}
+
 static BOOL repl_presentRenderbuffer(id self, SEL _cmd, NSUInteger target) {
     GLESState *st = stateOf(self);
     if (st == NULL || !st->valid) {
         return NO;
     }
-    if (gEGL.eglSwapBuffers && gDisplay != EGL_NO_DISPLAY && st->surf != EGL_NO_SURFACE) {
-        gEGL.eglSwapBuffers(gDisplay, st->surf);
+    EGLDisplay dpy = angleDisplay();
+    if (dpy == EGL_NO_DISPLAY || st->surf == EGL_NO_SURFACE) {
+        return NO;
+    }
+    // 确保当前上下文就是这个 context（GLKView 每帧都会 present，但 GL 调用
+    // 可能来自别的线程/别的 context）
+    if (tCurrent != self) {
+        (void)makeCurrentOn(self, st);
+    }
+
+    // app 通常画在自己的 FBO 里（GLKView 的 color renderbuffer 由我们分配了
+    // 普通存储），present 时把它 blit 到 framebuffer 0 —— 也就是 IOSurface
+    // 后备的那个 EGLSurface —— 再 swap 上屏。
+    if (st->onScreen && p_glGetIntegerv && p_glBlitFramebuffer) {
+        GLint cur = 0;
+        p_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &cur);
+        if (cur != 0) {
+            p_glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, (GLuint)cur);
+            p_glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, 0);
+            p_glBlitFramebuffer(0, 0, st->width, st->height,
+                                0, 0, st->width, st->height,
+                                0x4000 /* GL_COLOR_BUFFER_BIT */, 0x2600 /* GL_NEAREST */);
+            p_glBindFramebuffer(0x8D40 /* GL_FRAMEBUFFER */, (GLuint)cur);
+            if (!st->blitLogged) {
+                st->blitLogged = 1;
+                AGLOG("present: 从 FBO %d blit 到 IOSurface %dx%d", cur, st->width, st->height);
+            }
+        }
+    }
+    if (gEGL.eglSwapBuffers) {
+        gEGL.eglSwapBuffers(dpy, st->surf);
+    }
+    if (st->displayLayer != NULL) {
+        // 内容是 IOSurface，合成器每帧都会重新采样；重新赋值一次让
+        // CoreAnimation 提交新事务，否则画面会停在第一帧。
+        id layer = (__bridge id)st->displayLayer;
+        ((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"),
+                                              (__bridge id)st->ioSurface);
+    }
+    if (!st->presentLogged) {
+        st->presentLogged = 1;
+        AGLOG("present 首次完成 onScreen=%d", st->onScreen);
     }
     return YES;
 }
@@ -822,6 +996,7 @@ static BOOL repl_renderbufferStorage(id self, SEL _cmd, NSUInteger target, id dr
     }
 
     int w = 1, h = 1;
+    CGFloat scale = 1.0;
     // 用 respondsToSelector 取 bounds，避免硬依赖 QuartzCore 的 CALayer 类型
     if ([drawable respondsToSelector:@selector(bounds)]) {
         CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(drawable, @selector(bounds));
@@ -830,22 +1005,84 @@ static BOOL repl_renderbufferStorage(id self, SEL _cmd, NSUInteger target, id dr
             h = (int)b.size.height;
         }
     }
-    if (w == st->width && h == st->height) {
-        return YES;
+    if ([drawable respondsToSelector:@selector(contentsScale)]) {
+        CGFloat s = ((CGFloat (*)(id, SEL))objc_msgSend)(drawable, @selector(contentsScale));
+        if (s >= 1.0 && s <= 4.0) {
+            scale = s;
+        }
     }
+    int pw = (int)(w * scale + 0.5), ph = (int)(h * scale + 0.5);
 
     EGLDisplay dpy = angleDisplay();
     if (dpy == EGL_NO_DISPLAY || gConfig == NULL) {
+        AGLOG("renderbufferStorage: 没有 display/config");
         return NO;
     }
-    EGLint pbAttrs[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE };
-    EGLSurface fresh = gEGL.eglCreatePbufferSurface(dpy, gConfig, pbAttrs);
-    if (fresh == EGL_NO_SURFACE) {
+    // 下一步要给「当前绑定的 renderbuffer」分配存储，必须先让本 context 当前，
+    // 否则 glRenderbufferStorage 会落到别人的 context 上。
+    if (tCurrent != self && !makeCurrentOn(self, st)) {
+        AGLOG("renderbufferStorage: makeCurrent 失败");
         return NO;
+    }
+
+    // ---- 1. 先把 app 当前绑定的 renderbuffer 变成真的有存储 ----
+    // EAGL 的语义：这个调用是给「当前绑定的 renderbuffer」分配 drawable 存储。
+    // 系统 GLES 是空壳，我们自己补：按 drawable 尺寸分配一张 RGBA8。
+    // 少了这一步，GLKView 的 FBO 就是 incomplete，所有 draw 被丢弃 → 黑屏。
+    if (p_glRenderbufferStorage != NULL) {
+        p_glRenderbufferStorage(0x8D41 /* GL_RENDERBUFFER */, 0x8058 /* GL_RGBA8 */,
+                                (GLsizei)pw, (GLsizei)ph);
+        if (p_glCheckFramebufferStatus != NULL) {
+            GLenum s = p_glCheckFramebufferStatus(0x8D40 /* GL_FRAMEBUFFER */);
+            if (!st->rbLogged) {
+                st->rbLogged = 1;
+                AGLOG("renderbufferStorage: 分配 %dx%d（scale %.1f），FBO 状态 0x%x",
+                      pw, ph, (double)scale, s);
+            }
+        }
+    }
+
+    // ---- 2. 换一个能上屏的 drawable ----
+    EGLSurface fresh = EGL_NO_SURFACE;
+    void *ios = NULL;
+    if (gEGL.eglCreatePbufferFromClientBuffer != NULL) {
+        ios = makeSurface(pw, ph);
+        if (ios != NULL) {
+            EGLint attrs[] = {
+                EGL_WIDTH, pw,
+                EGL_HEIGHT, ph,
+                EGL_IOSURFACE_PLANE_ANGLE, 0,
+                EGL_TEXTURE_TYPE_ANGLE, 0x0DE1 /* GL_TEXTURE_2D */,
+                EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, 0x93A1 /* GL_BGRA8_EXT */,
+                EGL_NONE
+            };
+            fresh = gEGL.eglCreatePbufferFromClientBuffer(
+                dpy, EGL_IOSURFACE_ANGLE, ios, gConfig, attrs);
+            if (fresh == EGL_NO_SURFACE) {
+                AGLOG("IOSurface 表面创建失败（err 0x%x），回退普通 pbuffer",
+                      gEGL.eglGetError ? gEGL.eglGetError() : 0);
+                CFRelease((CFTypeRef)ios);
+                ios = NULL;
+            }
+        }
+    }
+    if (fresh == EGL_NO_SURFACE) {
+        EGLint pbAttrs[] = { EGL_WIDTH, pw, EGL_HEIGHT, ph, EGL_NONE };
+        fresh = gEGL.eglCreatePbufferSurface(dpy, gConfig, pbAttrs);
+        if (fresh == EGL_NO_SURFACE) {
+            AGLOG("pbuffer 也建不出来（err 0x%x）",
+                  gEGL.eglGetError ? gEGL.eglGetError() : 0);
+            return NO;
+        }
     }
     if (!gEGL.eglMakeCurrent(dpy, fresh, fresh, st->ctx)) {
+        AGLOG("新表面 makeCurrent 失败（err 0x%x）",
+              gEGL.eglGetError ? gEGL.eglGetError() : 0);
         if (gEGL.eglDestroySurface) {
             gEGL.eglDestroySurface(dpy, fresh);
+        }
+        if (ios != NULL) {
+            CFRelease((CFTypeRef)ios);
         }
         return NO;
     }
@@ -853,9 +1090,18 @@ static BOOL repl_renderbufferStorage(id self, SEL _cmd, NSUInteger target, id dr
         gEGL.eglDestroySurface(dpy, st->surf);
     }
     st->surf = fresh;
-    st->width = w;
-    st->height = h;
-    AGLOG("drawable 尺寸更新为 %dx%d", w, h);
+    st->width = pw;
+    st->height = ph;
+    st->onScreen = (ios != NULL);
+
+    if (ios != NULL) {
+        if (st->ioSurface != NULL) {
+            CFRelease((CFTypeRef)st->ioSurface);
+        }
+        st->ioSurface = (void *)ios;      // 持有这份 +1 引用，resize/dealloc 时 CFRelease
+        attachDisplayLayer(st, drawable, (__bridge id)ios, w, h, scale);
+    }
+    AGLOG("drawable 尺寸更新为 %dx%d onScreen=%d", pw, ph, st->onScreen);
     return YES;
 }
 
@@ -872,6 +1118,14 @@ static void repl_dealloc(id self, SEL _cmd) {
             if (st->ctx != EGL_NO_CONTEXT && gEGL.eglDestroyContext) {
                 gEGL.eglDestroyContext(gDisplay, st->ctx);
             }
+        }
+        if (st->ioSurface != NULL) {
+            CFRelease((CFTypeRef)st->ioSurface);
+        }
+        if (st->displayLayer != NULL) {
+            // __bridge_transfer 把 +1 的所有权交给 ARC，出作用域即释放
+            id l = (__bridge_transfer id)st->displayLayer;
+            (void)l;
         }
         free(st);
         setStateOf(self, NULL);

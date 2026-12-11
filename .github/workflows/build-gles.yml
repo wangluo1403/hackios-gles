@@ -35,13 +35,29 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           python3 --version
 
+      - name: 判断要不要重编 ANGLE
+        id: angle
+        run: |
+          # annibale-gles.bin（ANGLE 两个 dylib 的 zlib 包）已经在仓库里，
+          # 只要 ANGLE 版本没变就没必要重编 —— 那是这个工作流 90% 的耗时。
+          # 要换 ANGLE：删掉仓库里的 annibale-gles.bin 再推，或者改 angle-pin.txt。
+          if [ -s "$GITHUB_WORKSPACE/annibale-gles.bin" ]; then
+            echo "need=0" >> "$GITHUB_OUTPUT"
+            echo "已有 annibale-gles.bin（$(stat -f%z "$GITHUB_WORKSPACE/annibale-gles.bin") 字节），跳过 ANGLE 编译"
+          else
+            echo "need=1" >> "$GITHUB_OUTPUT"
+            echo "仓库里没有 annibale-gles.bin，完整编译 ANGLE"
+          fi
+
       - name: 缓存 depot_tools
+        if: steps.angle.outputs.need == '1'
         uses: actions/cache@v4
         with:
           path: ~/depot_tools
           key: depot-tools-${{ runner.os }}-v2
 
       - name: 准备 depot_tools
+        if: steps.angle.outputs.need == '1'
         run: |
           set -euo pipefail
           if [ ! -d "$HOME/depot_tools" ]; then
@@ -57,6 +73,7 @@ jobs:
           ls -l python3_bin_reldir.txt 2>/dev/null || echo "警告：bootstrap 未生成 python3_bin_reldir.txt"
 
       - name: 同步 ANGLE 源码与依赖
+        if: steps.angle.outputs.need == '1'
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
@@ -75,6 +92,7 @@ jobs:
           gclient sync --no-history --shallow
 
       - name: 生成构建文件
+        if: steps.angle.outputs.need == '1'
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
@@ -112,6 +130,7 @@ jobs:
           cat out/ios/args.gn
 
       - name: 编译 ANGLE
+        if: steps.angle.outputs.need == '1'
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
@@ -130,6 +149,13 @@ jobs:
           PKG="$GITHUB_WORKSPACE/pkg"
           rm -rf "$PKG"
           mkdir -p "$PKG"
+
+          if [ "${{ steps.angle.outputs.need }}" = "0" ]; then
+            cp "$GITHUB_WORKSPACE/annibale-gles.bin" "$PKG/annibale-gles.bin"
+            echo "复用仓库里的 annibale-gles.bin（跳过编译）"
+            ls -lh "$PKG"
+            exit 0
+          fi
 
           # 兼容两种产物布局：裸 .dylib 或 .framework（含 Versions/ 软链时 -L 解引用）
           pick() {  # $1=basename like libEGL
