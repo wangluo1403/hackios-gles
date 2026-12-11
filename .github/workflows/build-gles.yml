@@ -126,69 +126,98 @@ jobs:
           echo "--- 生效的 args ---"
           cat out/ios/args.gn
 
-      - name: 编译 ANGLE 静态库
+      - name: 编译 ANGLE
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
           cd "$HOME/angle"
           ninja -C out/ios libGLESv2 libEGL
-          ls -lh out/ios/*.a
+          # iOS 上产出的是 .framework 而不是 .a，别写 ls *.a —— 上一个版本就是
+          # 因为 `ls out/ios/*.a` 在 1532/1532 全部编译成功之后才报错退出。
+          echo "--- 产物 ---"
+          ls -d out/ios/*.framework
+          ls -lh out/ios/*.framework/lib*
 
-      - name: 编译 EAGLShim
-        run: |
-          set -euo pipefail
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang -arch arm64 -miphoneos-version-min=15.0 \
-                -isysroot "$SDK" \
-                -fobjc-arc -O2 -c \
-                "$GITHUB_WORKSPACE/EAGLShim.m" \
-                -o "$RUNNER_TEMP/EAGLShim.o"
-          ls -lh "$RUNNER_TEMP/EAGLShim.o"
-
-      - name: 链接成单个 OpenGLES.dylib
+      - name: 打包 ANGLE framework 并编译 shim
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           ANGLE="$HOME/angle/out/ios"
+          PKG="$GITHUB_WORKSPACE/pkg"
+          FW="$PKG/Frameworks"
+          rm -rf "$PKG"
+          mkdir -p "$FW"
 
-          # 把 ANGLE 两个静态库和 shim 全部装进一个 dylib。
-          # -all_load 必须加：没有任何目标文件显式引用 gl* 入口，
-          # 普通链接会把整批符号剔掉，Phira 会在 dyld 阶段报 symbol not found。
-          # -multiply_defined,suppress 兜住两个 .a 里重复的公共目标文件。
+          # iOS 上 ANGLE 产出的是 framework 动态库（不是 .a），这是 Apple 平台的
+          # 硬约束：dylib 必须装在 .framework 里才能被签名/加载。
+          echo "--- ANGLE 产物 ---"
+          ls -la "$ANGLE" | head -20
+          ls -la "$ANGLE"/*.framework 2>/dev/null | head
+
+          # -L 解引用符号链接：iOS framework 是扁平结构，但万一有 Versions/ 软链，
+          # 解引用后在 Windows 侧解包才不会因为建不了软链而失败。
+          cp -RL "$ANGLE/libGLESv2.framework" "$FW/"
+          cp -RL "$ANGLE/libEGL.framework" "$FW/"
+
+          # ANGLE 之间用 @rpath 互相引用。这里统一改成相对 app 的绝对路径，
+          # 这样不需要给 Phira 的主二进制加 LC_RPATH。
+          install_name_tool -id @executable_path/Frameworks/libGLESv2.framework/libGLESv2 \
+                            "$FW/libGLESv2.framework/libGLESv2"
+          install_name_tool -id @executable_path/Frameworks/libEGL.framework/libEGL \
+                            "$FW/libEGL.framework/libEGL"
+          for f in "$FW/libGLESv2.framework/libGLESv2" "$FW/libEGL.framework/libEGL"; do
+            install_name_tool -change @rpath/libEGL.framework/libEGL \
+                              @executable_path/Frameworks/libEGL.framework/libEGL "$f" 2>/dev/null || true
+            install_name_tool -change @rpath/libGLESv2.framework/libGLESv2 \
+                              @executable_path/Frameworks/libGLESv2.framework/libGLESv2 "$f" 2>/dev/null || true
+          done
+
+          echo "--- 编译 EAGLShim ---"
+          clang -arch arm64 -miphoneos-version-min=15.0 \
+                -isysroot "$SDK" -fobjc-arc -O2 -c \
+                "$GITHUB_WORKSPACE/EAGLShim.m" -o "$PKG/EAGLShim.o"
+
+          # 关键：shim 必须 re-export ANGLE 的 gl*/egl* 入口。
+          # Phira 的符号是按 library ordinal 两段式查找的，只会去 OpenGLES 这一个
+          # 镜像里找 _glCreateShader；不加 re-export 就会 dyld 阶段 symbol not found。
+          echo "--- 链接 OpenGLES ---"
           clang++ -arch arm64 -miphoneos-version-min=15.0 \
-                  -isysroot "$SDK" \
-                  -dynamiclib \
-                  -o "$GITHUB_WORKSPACE/OpenGLES.dylib" \
-                  -Wl,-all_load \
-                  -Wl,-multiply_defined,suppress \
-                  "$ANGLE/libGLESv2.a" \
-                  "$ANGLE/libEGL.a" \
-                  "$RUNNER_TEMP/EAGLShim.o" \
-                  -framework Foundation \
-                  -framework CoreFoundation \
-                  -framework Metal \
-                  -framework MetalKit \
-                  -framework QuartzCore \
-                  -framework CoreGraphics \
-                  -framework CoreVideo \
-                  -framework IOSurface \
-                  -framework UIKit \
-                  -lobjc \
-                  -Wl,-install_name,@executable_path/Frameworks/OpenGLES
+                  -isysroot "$SDK" -dynamiclib \
+                  -o "$FW/OpenGLES" \
+                  -F "$FW" \
+                  -framework libGLESv2 -framework libEGL \
+                  -Wl,-reexport_framework,libGLESv2 \
+                  -Wl,-reexport_framework,libEGL \
+                  -Wl,-install_name,@executable_path/Frameworks/OpenGLES \
+                  "$PKG/EAGLShim.o" \
+                  -framework Foundation -framework Metal -framework QuartzCore \
+                  -framework CoreGraphics -framework UIKit -lobjc
 
           echo "--- 产物 ---"
-          ls -lh "$GITHUB_WORKSPACE/OpenGLES.dylib"
-          lipo -info "$GITHUB_WORKSPACE/OpenGLES.dylib"
-          otool -D "$GITHUB_WORKSPACE/OpenGLES.dylib"
+          find "$FW" -maxdepth 2 -type f | sort
+          ls -lh "$FW/OpenGLES"
+          lipo -info "$FW/OpenGLES"
+          otool -L "$FW/OpenGLES"
+
+          # 改了 install name 之后原来的 ad-hoc 签名必然失效，重新 ad-hoc 签一遍。
+          # 设备端 trollstorehelper 安装时会再整体重签，这里只是为了本地文件自洽。
+          for f in "$FW/OpenGLES" "$FW/libGLESv2.framework/libGLESv2" "$FW/libEGL.framework/libEGL"; do
+            codesign --force -s - "$f" 2>/dev/null || echo "codesign 跳过 $f"
+          done
+
+          tar -czf "$GITHUB_WORKSPACE/Frameworks.tgz" -C "$PKG" Frameworks
+          ls -lh "$GITHUB_WORKSPACE/Frameworks.tgz"
 
       - name: 自检导出符号
         run: |
           set -euo pipefail
-          DYLIB="$GITHUB_WORKSPACE/OpenGLES.dylib"
-          SYMS=$(nm -gU "$DYLIB" | awk '{print $NF}')
+          FW="$GITHUB_WORKSPACE/pkg/Frameworks"
+          GLESV2="$FW/libGLESv2.framework/libGLESv2"
+          SHIM="$FW/OpenGLES"
+
           MISSING=0
-          # Phira 需要这 79 个 gl 入口里的每一个，缺一个会在 dyld 阶段直接
-          # 报 symbol not found，而不是黑屏，所以在这里就拦住。
+          # 79 个 gl 入口必须真实存在于 libGLESv2 里（这是 ANGLE 编出来的东西）
+          SYMS=$(nm -gU "$GLESV2" | awk '{print $NF}')
           for sym in \
             _glActiveTexture _glAttachShader _glBeginQuery _glBindBuffer _glBindFramebuffer \
             _glBindRenderbuffer _glBindTexture _glBindVertexArray _glBlendEquationSeparate \
@@ -208,17 +237,22 @@ jobs:
             _glUniform2fv _glUniform2iv _glUniform3fv _glUniform3iv _glUniform4fv _glUniform4iv \
             _glUniformMatrix4fv _glUseProgram _glVertexAttribDivisor _glVertexAttribPointer _glViewport
           do
-            if ! printf '%s\n' "$SYMS" | grep -qx "$sym"; then
-              echo "缺少 $sym"
-              MISSING=$((MISSING + 1))
-            fi
+            printf '%s\n' "$SYMS" | grep -qx "$sym" || { echo "libGLESv2 缺 $sym"; MISSING=$((MISSING + 1)); }
           done
+
+          # shim 必须导出 EAGL 类，且必须 re-export 两个 ANGLE framework
+          SHIM_SYMS=$(nm -gU "$SHIM" | awk '{print $NF}')
           for extra in '_OBJC_CLASS_$_EAGLContext' '_OBJC_CLASS_$_EAGLSharegroup' '_EAGLGetVersion'; do
-            if ! printf '%s\n' "$SYMS" | grep -qx "$extra"; then
-              echo "缺少 $extra"
-              MISSING=$((MISSING + 1))
-            fi
+            printf '%s\n' "$SHIM_SYMS" | grep -qx "$extra" || { echo "OpenGLES 缺 $extra"; MISSING=$((MISSING + 1)); }
           done
+
+          REEXP=$(otool -l "$SHIM" | grep -c "LC_REEXPORT_DYLIB" || true)
+          echo "LC_REEXPORT_DYLIB 条数: $REEXP（应为 2）"
+          test "$REEXP" -ge 2 || { echo "OpenGLES 没有 re-export ANGLE，Phira 会 symbol not found"; MISSING=$((MISSING + 1)); }
+
+          echo "--- dyld 视角的导出（前 20 条）---"
+          dyld_info -exports "$SHIM" 2>/dev/null | head -20 || true
+
           echo "缺失 $MISSING 个"
           test "$MISSING" -eq 0
 
@@ -226,7 +260,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: OpenGLES-dylib-ios-arm64
-          path: OpenGLES.dylib
+          path: Frameworks.tgz
           if-no-files-found: error
 
       - name: 失败时收集诊断信息

@@ -12,7 +12,7 @@ ci.py —— 驱动 GitHub Actions 编译 ANGLE + EAGLShim，并把产物回收�
   python ci.py trigger          # 手动触发一次构建
   python ci.py status           # 看当前运行状态与最后执行的步骤
   python ci.py logs             # 拉取失败时的完整日志（只打印末尾）
-  python ci.py fetch            # 下载产物 OpenGLES.dylib 到当前目录
+  python ci.py fetch            # 下载产物 Frameworks.tgz 到当前目录
   python ci.py all              # trigger + 等待 + fetch + 打包 IPA
   python ci.py all --ipa D:/k90/share/Phira-v0.6.7.ipa
 
@@ -184,22 +184,24 @@ def fetch_artifact(dest_dir=HERE):
     print("产物 id=%s  size=%d  created=%s" % (art["id"], art["size_in_bytes"], art["created_at"]))
     zp = os.path.join(dest_dir, "_artifact.zip")
     curl(API + repo_path("/actions/artifacts/%d/zip" % art["id"]), out=zp, auth=True)
+    # Actions 的产物本身是 zip，里面装着 Frameworks.tgz（framework 目录不能直接
+    # 用 zip 传，软链和权限位会丢）
     with zipfile.ZipFile(zp) as z:
         for name in z.namelist():
-            if name.endswith("OpenGLES.dylib"):
-                target = os.path.join(dest_dir, "OpenGLES.dylib")
+            if name.endswith("Frameworks.tgz"):
+                target = os.path.join(dest_dir, "Frameworks.tgz")
                 with open(target, "wb") as f:
                     f.write(z.read(name))
                 print("已保存 %s (%d 字节)" % (target, os.path.getsize(target)))
                 os.remove(zp)
                 return target
-    sys.exit("压缩包里没有 OpenGLES.dylib")
+    sys.exit("压缩包里没有 Frameworks.tgz")
 
 
-def patch_ipa(dylib, ipa, out=None):
+def patch_ipa(frameworks_tar, ipa, out=None):
     out = out or os.path.join(os.path.dirname(ipa) or ".", "Phira-gles.ipa")
     cmd = [sys.executable, os.path.join(HERE, "patch_phira.py"),
-           "--ipa", ipa, "--dylib", dylib, "--out", out]
+           "--ipa", ipa, "--frameworks-tar", frameworks_tar, "--out", out]
     print("执行:", " ".join(cmd))
     p = subprocess.run(cmd)
     if p.returncode != 0:
@@ -243,8 +245,8 @@ def main():
             print("\n构建未成功，抓日志尾部：")
             dump_logs(r["id"], tail=120)
             sys.exit(1)
-        dylib = fetch_artifact()
-        patch_ipa(dylib, args.ipa, args.out)
+        tgz = fetch_artifact()
+        patch_ipa(tgz, args.ipa, args.out)
 
 
 if __name__ == "__main__":
