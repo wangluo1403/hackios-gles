@@ -1,0 +1,14 @@
+# 构建产物
+OpenGLES.dylib
+EAGLShim.o
+*.o
+*.a
+
+# 中间目录
+out/
+angle/
+depot_tools/
+
+# 系统文件
+.DS_Store
+Thumbs.db

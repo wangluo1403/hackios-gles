@@ -1,0 +1,226 @@
+name: build-gles-for-hackios
+
+# 在 macOS runner 上把 ANGLE 编译成 iOS arm64 的 OpenGLES.dylib，
+# 并把 EAGLShim 一起链进去。产物直接替换 Phira 的 OpenGLES 依赖。
+#
+# 仓库根目录就是这个 shim 工程（EAGLShim.m 在根上）。
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 120
+
+    steps:
+      - name: 取出本仓库
+        uses: actions/checkout@v4
+
+      - name: 报告工具链
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+          sw_vers
+          python3 --version
+
+      - name: 缓存 depot_tools
+        uses: actions/cache@v4
+        with:
+          path: ~/depot_tools
+          key: depot_tools-${{ runner.os }}-v1
+          restore-keys: |
+            depot_tools-${{ runner.os }}-
+
+      - name: 准备 depot_tools
+        run: |
+          set -euo pipefail
+          if [ ! -d "$HOME/depot_tools/.git" ]; then
+            rm -rf "$HOME/depot_tools"
+            git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          fi
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+          # CI 上不要每次自动更新 depot_tools，省时间也避免中途自更新失败
+          echo "DEPOT_TOOLS_UPDATE=0" >> "$GITHUB_ENV"
+          echo "DEPOT_TOOLS_METRICS=0" >> "$GITHUB_ENV"
+
+      - name: 同步 ANGLE 源码与依赖
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/depot_tools:$PATH"
+          cd "$HOME"
+          if [ ! -d angle/.git ]; then
+            git clone --depth 1 https://chromium.googlesource.com/angle/angle angle
+          fi
+          cd angle
+
+          # 可选：固定到某个已知能编 iOS 的提交（angle-pin.txt 非空时生效）
+          if [ -f "$GITHUB_WORKSPACE/angle-pin.txt" ]; then
+            PIN=$(tr -d ' \r\n' < "$GITHUB_WORKSPACE/angle-pin.txt")
+            if [ -n "$PIN" ]; then
+              git fetch --depth 1 origin "$PIN" || true
+              git checkout "$PIN" || echo "pin 拉不到，用默认分支继续"
+            fi
+          fi
+
+          # bootstrap.py 负责生成 .gclient；没有 .gclient 时 gclient sync 会直接报错
+          if [ -f scripts/bootstrap.py ]; then
+            python3 scripts/bootstrap.py || true
+          fi
+          if [ ! -f .gclient ]; then
+            gclient config --name . https://chromium.googlesource.com/angle/angle.git
+          fi
+          gclient sync -D --no-history
+          echo "--- DEPS 是否齐全 ---"
+          ls -d build buildtools third_party 2>/dev/null || true
+
+      - name: 生成构建文件
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/depot_tools:$PATH"
+          cd "$HOME/angle"
+          gn gen out/ios --args='
+            target_os="ios"
+            target_cpu="arm64"
+            is_debug=false
+            is_official_build=false
+            is_component_build=false
+            symbol_level=0
+            treat_warnings_as_errors=false
+            angle_enable_metal=true
+            angle_enable_gl=false
+            angle_enable_vulkan=false
+            angle_enable_swiftshader=false
+            angle_enable_null=false
+            angle_enable_wgpu=false
+            angle_build_all=false
+            ios_deployment_target="15.0"
+            use_xcode_clang=true
+          '
+          gn args out/ios --list=angle_enable_metal --short
+
+      - name: 编译 ANGLE 静态库
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/depot_tools:$PATH"
+          cd "$HOME/angle"
+          ninja -C out/ios libGLESv2 libEGL
+          ls -lh out/ios/*.a
+
+      - name: 编译 EAGLShim
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -miphoneos-version-min=15.0 \
+                -isysroot "$SDK" \
+                -fobjc-arc -O2 -c \
+                "$GITHUB_WORKSPACE/EAGLShim.m" \
+                -o "$RUNNER_TEMP/EAGLShim.o"
+          ls -lh "$RUNNER_TEMP/EAGLShim.o"
+
+      - name: 链接成单个 OpenGLES.dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          ANGLE="$HOME/angle/out/ios"
+
+          # 把 ANGLE 两个静态库和 shim 全部装进一个 dylib。
+          # -all_load 必须加：没有任何目标文件显式引用 gl* 入口，
+          # 普通链接会把整批符号剔掉，Phira 会在 dyld 阶段报 symbol not found。
+          # -multiply_defined,suppress 兜住两个 .a 里重复的公共目标文件。
+          clang++ -arch arm64 -miphoneos-version-min=15.0 \
+                  -isysroot "$SDK" \
+                  -dynamiclib \
+                  -o "$GITHUB_WORKSPACE/OpenGLES.dylib" \
+                  -Wl,-all_load \
+                  -Wl,-multiply_defined,suppress \
+                  "$ANGLE/libGLESv2.a" \
+                  "$ANGLE/libEGL.a" \
+                  "$RUNNER_TEMP/EAGLShim.o" \
+                  -framework Foundation \
+                  -framework CoreFoundation \
+                  -framework Metal \
+                  -framework MetalKit \
+                  -framework QuartzCore \
+                  -framework CoreGraphics \
+                  -framework CoreVideo \
+                  -framework IOSurface \
+                  -framework UIKit \
+                  -lobjc \
+                  -Wl,-install_name,@executable_path/Frameworks/OpenGLES
+
+          echo "--- 产物 ---"
+          ls -lh "$GITHUB_WORKSPACE/OpenGLES.dylib"
+          lipo -info "$GITHUB_WORKSPACE/OpenGLES.dylib"
+          otool -D "$GITHUB_WORKSPACE/OpenGLES.dylib"
+
+      - name: 自检导出符号
+        run: |
+          set -euo pipefail
+          DYLIB="$GITHUB_WORKSPACE/OpenGLES.dylib"
+          SYMS=$(nm -gU "$DYLIB" | awk '{print $NF}')
+          MISSING=0
+          # Phira 需要这 79 个 gl 入口里的每一个，缺一个会在 dyld 阶段直接
+          # 报 symbol not found，而不是黑屏，所以在这里就拦住。
+          for sym in \
+            _glActiveTexture _glAttachShader _glBeginQuery _glBindBuffer _glBindFramebuffer \
+            _glBindRenderbuffer _glBindTexture _glBindVertexArray _glBlendEquationSeparate \
+            _glBlendFunc _glBlendFuncSeparate _glBlitFramebuffer _glBufferData _glBufferSubData \
+            _glClear _glClearColor _glClearDepthf _glClearStencil _glColorMask _glCompileShader \
+            _glCopyTexImage2D _glCreateProgram _glCreateShader _glCullFace _glDeleteFramebuffers \
+            _glDeleteRenderbuffers _glDeleteTextures _glDepthFunc _glDisable \
+            _glDisableVertexAttribArray _glDrawElements _glDrawElementsInstanced _glEnable \
+            _glEnableVertexAttribArray _glEndQuery _glFramebufferRenderbuffer \
+            _glFramebufferTexture2D _glFrontFace _glGenBuffers _glGenFramebuffers _glGenQueries \
+            _glGenRenderbuffers _glGenTextures _glGenVertexArrays _glGenerateMipmap \
+            _glGetAttribLocation _glGetError _glGetIntegerv _glGetProgramInfoLog _glGetProgramiv \
+            _glGetShaderInfoLog _glGetShaderiv _glGetUniformLocation _glLinkProgram _glPixelStorei \
+            _glReadPixels _glRenderbufferStorageMultisample _glScissor _glShaderSource \
+            _glStencilFuncSeparate _glStencilMaskSeparate _glStencilOpSeparate _glTexImage2D \
+            _glTexParameteri _glTexSubImage2D _glUniform1fv _glUniform1i _glUniform1iv \
+            _glUniform2fv _glUniform2iv _glUniform3fv _glUniform3iv _glUniform4fv _glUniform4iv \
+            _glUniformMatrix4fv _glUseProgram _glVertexAttribDivisor _glVertexAttribPointer _glViewport
+          do
+            if ! printf '%s\n' "$SYMS" | grep -qx "$sym"; then
+              echo "缺少 $sym"
+              MISSING=$((MISSING + 1))
+            fi
+          done
+          for extra in '_OBJC_CLASS_$_EAGLContext' '_OBJC_CLASS_$_EAGLSharegroup' '_EAGLGetVersion'; do
+            if ! printf '%s\n' "$SYMS" | grep -qx "$extra"; then
+              echo "缺少 $extra"
+              MISSING=$((MISSING + 1))
+            fi
+          done
+          echo "缺失 $MISSING 个"
+          test "$MISSING" -eq 0
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenGLES-dylib-ios-arm64
+          path: OpenGLES.dylib
+          if-no-files-found: error
+
+      - name: 失败时收集诊断信息
+        if: failure()
+        run: |
+          {
+            echo "===== gn args ====="
+            cat "$HOME/angle/out/ios/args.gn" 2>/dev/null || true
+            echo "===== 已同步的目录 ====="
+            ls -d "$HOME"/angle/build "$HOME"/angle/buildtools "$HOME"/angle/third_party 2>/dev/null || true
+            echo "===== 静态库 ====="
+            ls -lh "$HOME"/angle/out/ios/*.a 2>/dev/null || true
+          } > "$GITHUB_WORKSPACE/diagnostics.txt" 2>&1
+          cat "$GITHUB_WORKSPACE/diagnostics.txt"
+
+      - name: 上传诊断信息
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics
+          path: diagnostics.txt
+          if-no-files-found: ignore

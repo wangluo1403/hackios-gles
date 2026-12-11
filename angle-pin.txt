@@ -1,0 +1,3 @@
+# 可选：把 ANGLE 固定到某个已知能编 iOS 的提交。
+# 留空或删掉本文件则用 ANGLE 默认分支。
+# 若 eglCreateContext 因 Metal 特性不足失败，回退到较早的提交往往能绕过。
