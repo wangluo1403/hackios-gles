@@ -505,7 +505,9 @@ typedef struct {
 } GLESState;
 
 static const void *kStateKey = &kStateKey;
-static __thread id tCurrent = nil;
+// __thread 不能持有 __strong（ARC 非平凡所有权）；上下文生命周期由调用方
+// 管理，这里只是借来的当前指针，用 __unsafe_unretained。
+static __thread __unsafe_unretained id tCurrent = nil;
 
 static GLESState *stateOf(id self) {
     if (self == nil) {
