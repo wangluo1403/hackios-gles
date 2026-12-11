@@ -37,6 +37,7 @@ echo "=== 2. gn gen ==="
 gn gen out/ios --args='
   target_os="ios"
   target_cpu="arm64"
+  target_environment="device"
   is_debug=false
   is_official_build=true
   is_component_build=false

@@ -106,6 +106,7 @@ jobs:
           "$GN" gen out/ios --args='
             target_os="ios"
             target_cpu="arm64"
+            target_environment="device"
             is_debug=false
             is_official_build=false
             is_component_build=false
