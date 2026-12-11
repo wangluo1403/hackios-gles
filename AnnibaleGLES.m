@@ -47,6 +47,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/errno.h>
 #include <mach-o/dyld.h>
@@ -168,7 +170,35 @@ static struct {
 static void *gAngleGLES = NULL;   // libGLESv2 handle
 static void *gAngleEGL = NULL;    // libEGL handle
 
-#define AGLOG(fmt, ...) NSLog(@"[AGLES] " fmt, ##__VA_ARGS__)
+#define GLES_DIR      "/private/var/tmp/annibale-gles"
+#define GLES_EGL      GLES_DIR "/libEGL.dylib"
+#define GLES_GLESV2   GLES_DIR "/libGLESv2.dylib"
+#define GLES_BIN      "/annibale/lib/annibale-gles.bin"
+
+// app 进程的 NSLog 进不了内核日志通道，诊断信息必须落盘。
+static void aglog_write(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    NSLog(@"[AGLES] %s", buf);
+    static int fd = -2;
+    if (fd == -2) {
+        fd = open(GLES_DIR "/status.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
+        if (fd < 0) {
+            fd = open("/private/var/tmp/agles-status.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
+        }
+    }
+    if (fd >= 0) {
+        char line[1152];
+        int m = snprintf(line, sizeof(line), "[AGLES] %s\n", buf);
+        if (m > 0) (void)write(fd, line, (size_t)m);
+    }
+}
+#define AGLOG(fmt, ...) aglog_write(fmt, ##__VA_ARGS__)
 
 // ---------------------------------------------------------------------------
 // ANGLE 的落盘位置与压缩包布局
@@ -180,10 +210,6 @@ static void *gAngleEGL = NULL;    // libEGL handle
 // 两个流按固定顺序排列，不存文件名 —— 名字由本文件决定，省一点空间。
 // ---------------------------------------------------------------------------
 
-#define GLES_DIR      "/private/var/tmp/annibale-gles"
-#define GLES_EGL      GLES_DIR "/libEGL.dylib"
-#define GLES_GLESV2   GLES_DIR "/libGLESv2.dylib"
-#define GLES_BIN      "/annibale/lib/annibale-gles.bin"
 
 static int readWholeFile(const char *path, unsigned char **out, size_t *outLen) {
     FILE *f = fopen(path, "rb");
@@ -649,13 +675,22 @@ static id repl_initWithAPI_sharegroup(id self, SEL _cmd, EAGLRenderingAPI api, i
         return self;
     }
 
-    EGLint ctxAttrs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, (api >= kEAGLRenderingAPIOpenGLES3) ? 3 : 2,
-        EGL_NONE
-    };
-    st->ctx = gEGL.eglCreateContext(dpy, gConfig, EGL_NO_CONTEXT, ctxAttrs);
+    EGLint want = (api >= kEAGLRenderingAPIOpenGLES3) ? 3 : 2;
+    for (int attempt = 0; attempt < 2 && st->ctx == EGL_NO_CONTEXT; attempt++) {
+        EGLint ver = (attempt == 0) ? want : (want == 3 ? 2 : 3);
+        EGLint ctxAttrs[] = {
+            EGL_CONTEXT_CLIENT_VERSION, ver,
+            EGL_NONE
+        };
+        st->ctx = gEGL.eglCreateContext(dpy, gConfig, EGL_NO_CONTEXT, ctxAttrs);
+        if (st->ctx == EGL_NO_CONTEXT) {
+            AGLOG("eglCreateContext v%d 失败（err 0x%x）", ver,
+                  gEGL.eglGetError ? gEGL.eglGetError() : 0);
+        } else {
+            AGLOG("上下文就绪 api=%d ctx=%p", ver, st->ctx);
+        }
+    }
     if (st->ctx == EGL_NO_CONTEXT) {
-        AGLOG("eglCreateContext 失败（err 0x%x）", gEGL.eglGetError ? gEGL.eglGetError() : 0);
         return self;
     }
 
@@ -859,7 +894,7 @@ static void annibaleGLESInit(void) {
         return;
     }
 
-    AGLOG("进程 %s 注入，开始初始化", getprogname());
+    AGLOG("shim r3 构建于 %s %s 进程 %s", __DATE__, __TIME__, getprogname());
     if (!loadAngle()) {
         AGLOG("ANGLE 不可用，GLES 保持原样（应用会黑屏）");
         return;
