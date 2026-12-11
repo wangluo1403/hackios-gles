@@ -1,24 +1,26 @@
-name: build-gles-for-hackios
+name: build annibale-gles
 
-# 在 macOS runner 上把 ANGLE 编译成 iOS arm64 的 OpenGLES.dylib，
-# 并把 EAGLShim 一起链进去。产物直接替换 Phira 的 OpenGLES 依赖。
+# 产物是给 HackiOS 系统盘用的两个文件：
+#   libannibale-gles.dylib   注入进进程的 shim（几十 KB，__interpose 79 个 GL 入口）
+#   annibale-gles.bin        zlib 压缩的 ANGLE（libEGL + libGLESv2）
 #
-# 仓库根目录就是这个 shim 工程（EAGLShim.m 在根上）。
+# 为什么压缩：boot 分区固定 96 MiB（原厂 boot_a-stock.img 正好 100,663,296 字节），
+# root.apfs 只剩约 1.14 MiB 空闲，而 ANGLE 未压缩有 2-3 MB。shim 在 constructor
+# 里解压到 /private/var/tmp/annibale-gles/ 再 dlopen。
 
 on:
   push:
-    # 只在这些文件变化时才重建，避免改文档也触发一次 30 分钟的 macOS 编译
     paths:
-      - 'EAGLShim.m'
-      - 'patch_phira.py'
-      - 'build-local.sh'
+      - 'AnnibaleGLES.m'
+      - 'interpose_gen.h'
+      - 'gen_interpose.py'
       - 'angle-pin.txt'
       - '.github/workflows/build-gles.yml'
   workflow_dispatch:
 
 jobs:
   build:
-    # macos-14 镜像已被 GitHub 下线（任务会 3 秒内被 cancelled），改用 macos-latest
+    # macos-14 镜像已被 GitHub 下线（任务会在 3 秒内被 cancelled），必须用 macos-latest
     runs-on: macos-latest
     timeout-minutes: 120
 
@@ -28,34 +30,28 @@ jobs:
 
       - name: 报告工具链
         run: |
+          sw_vers
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --show-sdk-path
-          sw_vers
           python3 --version
 
       - name: 缓存 depot_tools
         uses: actions/cache@v4
         with:
           path: ~/depot_tools
-          key: depot_tools-${{ runner.os }}-v1
-          restore-keys: |
-            depot_tools-${{ runner.os }}-
+          key: depot-tools-${{ runner.os }}-v2
 
       - name: 准备 depot_tools
         run: |
           set -euo pipefail
-          if [ ! -d "$HOME/depot_tools/.git" ]; then
-            rm -rf "$HOME/depot_tools"
+          if [ ! -d "$HOME/depot_tools" ]; then
             git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
           fi
           echo "$HOME/depot_tools" >> "$GITHUB_PATH"
           echo "DEPOT_TOOLS_METRICS=0" >> "$GITHUB_ENV"
 
-          # 关键：depot_tools 首次使用必须 bootstrap（通过 CIPD 装 python3 和 gn）。
-          # 不 bootstrap 时 `gn` 会直接报
-          #   python3_bin_reldir.txt not found. need to initialize depot_tools ...
-          # 之前设了 DEPOT_TOOLS_UPDATE=0 把这步自动更新关掉，正好把 bootstrap 也挡了。
+          # depot_tools 首次使用必须 bootstrap（CIPD 装 python3 和 gn）。
+          # 不 bootstrap 时 gn 会报 python3_bin_reldir.txt not found。
           cd "$HOME/depot_tools"
           ./ensure_bootstrap || ./update_depot_tools || true
           ls -l python3_bin_reldir.txt 2>/dev/null || echo "警告：bootstrap 未生成 python3_bin_reldir.txt"
@@ -64,64 +60,53 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
-          cd "$HOME"
-          if [ ! -d angle/.git ]; then
-            git clone --depth 1 https://chromium.googlesource.com/angle/angle angle
+          if [ ! -d "$HOME/angle/.git" ]; then
+            mkdir -p "$HOME/angle"
+            cd "$HOME/angle"
+            fetch --nohooks --no-history angle
           fi
-          cd angle
-
-          # 可选：固定到某个已知能编 iOS 的提交（angle-pin.txt 非空时生效）
-          if [ -f "$GITHUB_WORKSPACE/angle-pin.txt" ]; then
-            # 只取非注释行，否则注释文字会被当成 ref 传给 git
-            PIN=$(grep -v '^[[:space:]]*#' "$GITHUB_WORKSPACE/angle-pin.txt" | tr -d ' \r\n' || true)
-            if [ -n "$PIN" ]; then
-              git fetch --depth 1 origin "$PIN" || true
-              git checkout "$PIN" || echo "pin 拉不到，用默认分支继续"
-            fi
+          cd "$HOME/angle"
+          # 只取非注释行，否则注释文字会被当成 ref 传给 git
+          PIN=$(grep -v '^[[:space:]]*#' "$GITHUB_WORKSPACE/angle-pin.txt" 2>/dev/null | tr -d ' \r\n' || true)
+          if [ -n "${PIN:-}" ]; then
+            echo "把 ANGLE 固定到 $PIN"
+            git checkout "$PIN"
           fi
-
-          # bootstrap.py 负责生成 .gclient；没有 .gclient 时 gclient sync 会直接报错
-          if [ -f scripts/bootstrap.py ]; then
-            python3 scripts/bootstrap.py || true
-          fi
-          if [ ! -f .gclient ]; then
-            gclient config --name . https://chromium.googlesource.com/angle/angle.git
-          fi
-          gclient sync -D --no-history
-          echo "--- DEPS 是否齐全 ---"
-          ls -d build buildtools third_party 2>/dev/null || true
+          gclient sync --no-history --shallow
 
       - name: 生成构建文件
         run: |
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
           cd "$HOME/angle"
-          # depot_tools 的 gn 是包装脚本，依赖 bootstrap；起不来时退回 ANGLE 自带的 gn
+
           GN=$(command -v gn || true)
           if [ -z "$GN" ] || ! "$GN" --version >/dev/null 2>&1; then
             GN="$HOME/angle/buildtools/mac/gn"
             echo "改用 ANGLE 自带 gn: $GN"
           fi
           "$GN" --version
+
+          # 只留 Metal 后端。iOS 上本来就只有 Metal 可用，关掉 Vulkan/GL/
+          # SwiftShader/Null/WGPU 能显著减小 libGLESv2 体积 —— 这是能塞进
+          # 1.14 MiB 空闲空间的前提。
           "$GN" gen out/ios --args='
-            target_os="ios"
+            is_debug=false
+            is_component_build=false
             target_cpu="arm64"
             target_environment="device"
             ios_enable_code_signing=false
-            is_debug=false
-            is_official_build=false
-            is_component_build=false
-            symbol_level=0
-            treat_warnings_as_errors=false
-            angle_enable_metal=true
-            angle_enable_gl=false
             angle_enable_vulkan=false
+            angle_enable_gl=false
             angle_enable_swiftshader=false
             angle_enable_null=false
             angle_enable_wgpu=false
-            angle_build_all=false
-            ios_deployment_target="15.0"
-            use_xcode_clang=true
+            angle_enable_d3d9=false
+            angle_enable_d3d11=false
+            angle_enable_trace=false
+            symbol_level=0
+            enable_stripping=true
+            use_lld=true
           '
           echo "--- 生效的 args ---"
           cat out/ios/args.gn
@@ -132,135 +117,193 @@ jobs:
           export PATH="$HOME/depot_tools:$PATH"
           cd "$HOME/angle"
           ninja -C out/ios libGLESv2 libEGL
-          # iOS 上产出的是 .framework 而不是 .a，别写 ls *.a —— 上一个版本就是
-          # 因为 `ls out/ios/*.a` 在 1532/1532 全部编译成功之后才报错退出。
+          # iOS 上产出的是 .framework 而不是 .a，别写 ls *.a
           echo "--- 产物 ---"
           ls -d out/ios/*.framework
           ls -lh out/ios/*.framework/lib*
 
-      - name: 打包 ANGLE framework 并编译 shim
+      - name: 打包 ANGLE 并压缩
+        run: |
+          set -euo pipefail
+          ANGLE="$HOME/angle/out/ios"
+          PKG="$GITHUB_WORKSPACE/pkg"
+          rm -rf "$PKG"
+          mkdir -p "$PKG"
+
+          # iOS framework 是扁平结构，但万一有 Versions/ 软链，-L 解引用后
+          # 在 Windows 侧解包才不会因为建不了软链而失败。
+          cp -RL "$ANGLE/libEGL.framework/libEGL"       "$PKG/libEGL.dylib"
+          cp -RL "$ANGLE/libGLESv2.framework/libGLESv2" "$PKG/libGLESv2.dylib"
+          chmod 0755 "$PKG"/*.dylib
+
+          # install_name 必须和 shim 解压后的真实路径逐字一致。用
+          # /private/var/tmp 而不是 /tmp：/tmp 是符号链接，dyld 会把同一个库
+          # 当成两个不同镜像。
+          DEST=/private/var/tmp/annibale-gles
+          install_name_tool -id "$DEST/libEGL.dylib"    "$PKG/libEGL.dylib"
+          install_name_tool -id "$DEST/libGLESv2.dylib" "$PKG/libGLESv2.dylib"
+
+          # ANGLE 内部用 @rpath 互相引用，从 /private/var/tmp dlopen 时
+          # @rpath 里没有那个目录，必须改成绝对路径。
+          for f in "$PKG/libEGL.dylib" "$PKG/libGLESv2.dylib"; do
+            install_name_tool -change @rpath/libEGL.framework/libEGL \
+                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
+            install_name_tool -change @rpath/libGLESv2.framework/libGLESv2 \
+                              "$DEST/libGLESv2.dylib" "$f" 2>/dev/null || true
+            install_name_tool -change @loader_path/libEGL.framework/libEGL \
+                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
+            install_name_tool -change @executable_path/Frameworks/libEGL.framework/libEGL \
+                              "$DEST/libEGL.dylib" "$f" 2>/dev/null || true
+          done
+
+          echo "--- 依赖检查 ---"
+          otool -L "$PKG/libEGL.dylib" | head -8
+          otool -L "$PKG/libGLESv2.dylib" | head -8
+
+          # 改过 install_name 后原来的 ad-hoc 签名失效，重签一遍
+          codesign --force -s - "$PKG/libEGL.dylib"
+          codesign --force -s - "$PKG/libGLESv2.dylib"
+
+          echo "--- 未压缩大小 ---"
+          ls -l "$PKG"/*.dylib | awk '{printf "  %10d %s\n", $5, $9}'
+
+          python3 - "$PKG" <<'PYEOF'
+          import struct, sys, zlib, os
+          pkg = sys.argv[1]
+          egl  = open(os.path.join(pkg, 'libEGL.dylib'), 'rb').read()
+          gles = open(os.path.join(pkg, 'libGLESv2.dylib'), 'rb').read()
+          c0 = zlib.compress(egl, 9)
+          c1 = zlib.compress(gles, 9)
+          # 布局必须和 AnnibaleGLES.m 的 unpackAngle 一致：
+          #   magic(4) ver(4) len0(4) c0 len1(4) c1
+          blob = b'AGLS' + struct.pack('<II', 1, len(c0)) + c0 \
+                          + struct.pack('<I', len(c1)) + c1
+          open(os.path.join(pkg, 'annibale-gles.bin'), 'wb').write(blob)
+          print('libEGL     %8d -> %8d' % (len(egl),  len(c0)))
+          print('libGLESv2  %8d -> %8d' % (len(gles), len(c1)))
+          print('annibale-gles.bin  %d 字节 (%.1f KB)' % (len(blob), len(blob) / 1024.0))
+          PYEOF
+
+      - name: 编译 shim
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          ANGLE="$HOME/angle/out/ios"
           PKG="$GITHUB_WORKSPACE/pkg"
-          FW="$PKG/Frameworks"
-          rm -rf "$PKG"
-          mkdir -p "$FW"
 
-          # iOS 上 ANGLE 产出的是 framework 动态库（不是 .a），这是 Apple 平台的
-          # 硬约束：dylib 必须装在 .framework 里才能被签名/加载。
-          echo "--- ANGLE 产物 ---"
-          ls -la "$ANGLE" | head -20
-          ls -la "$ANGLE"/*.framework 2>/dev/null | head
-
-          # -L 解引用符号链接：iOS framework 是扁平结构，但万一有 Versions/ 软链，
-          # 解引用后在 Windows 侧解包才不会因为建不了软链而失败。
-          cp -RL "$ANGLE/libGLESv2.framework" "$FW/"
-          cp -RL "$ANGLE/libEGL.framework" "$FW/"
-
-          # ANGLE 之间用 @rpath 互相引用。这里统一改成相对 app 的绝对路径，
-          # 这样不需要给 Phira 的主二进制加 LC_RPATH。
-          install_name_tool -id @executable_path/Frameworks/libGLESv2.framework/libGLESv2 \
-                            "$FW/libGLESv2.framework/libGLESv2"
-          install_name_tool -id @executable_path/Frameworks/libEGL.framework/libEGL \
-                            "$FW/libEGL.framework/libEGL"
-          for f in "$FW/libGLESv2.framework/libGLESv2" "$FW/libEGL.framework/libEGL"; do
-            install_name_tool -change @rpath/libEGL.framework/libEGL \
-                              @executable_path/Frameworks/libEGL.framework/libEGL "$f" 2>/dev/null || true
-            install_name_tool -change @rpath/libGLESv2.framework/libGLESv2 \
-                              @executable_path/Frameworks/libGLESv2.framework/libGLESv2 "$f" 2>/dev/null || true
-          done
-
-          echo "--- 编译 EAGLShim ---"
+          # -framework OpenGLES 是必需的：__interpose 表的 orig 项需要系统符号
+          # 的真实地址，dlsym 拿到的地址放不进静态表（dyld 在 bind 阶段就用它）。
+          #
+          # 不加 -dead_strip：gInterposers 是个没人引用的 static 数组，ld64 的
+          # 死代码分析会把它所在的 __DATA,__interpose 段判为 dead 而整段删掉，
+          # 结果就是 shim 编出来了但一条 interpose 都不生效，且运行时毫无报错。
           clang -arch arm64 -miphoneos-version-min=15.0 \
-                -isysroot "$SDK" -fobjc-arc -O2 -c \
-                "$GITHUB_WORKSPACE/EAGLShim.m" -o "$PKG/EAGLShim.o"
+                -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib \
+                -o "$PKG/libannibale-gles.dylib" \
+                "$GITHUB_WORKSPACE/AnnibaleGLES.m" \
+                -framework Foundation -framework OpenGLES -lz \
+                -Wl,-install_name,/annibale/lib/libannibale-gles.dylib
 
-          # 关键：shim 必须 re-export ANGLE 的 gl*/egl* 入口。
-          # Phira 的符号是按 library ordinal 两段式查找的，只会去 OpenGLES 这一个
-          # 镜像里找 _glCreateShader；不加 re-export 就会 dyld 阶段 symbol not found。
-          echo "--- 链接 OpenGLES ---"
-          clang++ -arch arm64 -miphoneos-version-min=15.0 \
-                  -isysroot "$SDK" -dynamiclib \
-                  -o "$FW/OpenGLES" \
-                  -F "$FW" \
-                  -framework libGLESv2 -framework libEGL \
-                  -Wl,-reexport_framework,libGLESv2 \
-                  -Wl,-reexport_framework,libEGL \
-                  -Wl,-install_name,@executable_path/Frameworks/OpenGLES \
-                  "$PKG/EAGLShim.o" \
-                  -framework Foundation -framework Metal -framework QuartzCore \
-                  -framework CoreGraphics -framework UIKit -lobjc
+          echo "--- shim ---"
+          ls -lh "$PKG/libannibale-gles.dylib"
+          lipo -info "$PKG/libannibale-gles.dylib"
+          otool -L "$PKG/libannibale-gles.dylib"
 
-          echo "--- 产物 ---"
-          find "$FW" -maxdepth 2 -type f | sort
-          ls -lh "$FW/OpenGLES"
-          lipo -info "$FW/OpenGLES"
-          otool -L "$FW/OpenGLES"
-
-          # 改了 install name 之后原来的 ad-hoc 签名必然失效，重新 ad-hoc 签一遍。
-          # 设备端 trollstorehelper 安装时会再整体重签，这里只是为了本地文件自洽。
-          for f in "$FW/OpenGLES" "$FW/libGLESv2.framework/libGLESv2" "$FW/libEGL.framework/libEGL"; do
-            codesign --force -s - "$f" 2>/dev/null || echo "codesign 跳过 $f"
-          done
-
-          tar -czf "$GITHUB_WORKSPACE/Frameworks.tgz" -C "$PKG" Frameworks
-          ls -lh "$GITHUB_WORKSPACE/Frameworks.tgz"
-
-      - name: 自检导出符号
+      - name: 自检
         run: |
           set -euo pipefail
-          FW="$GITHUB_WORKSPACE/pkg/Frameworks"
-          GLESV2="$FW/libGLESv2.framework/libGLESv2"
-          SHIM="$FW/OpenGLES"
-
+          PKG="$GITHUB_WORKSPACE/pkg"
+          SHIM="$PKG/libannibale-gles.dylib"
+          BIN="$PKG/annibale-gles.bin"
           MISSING=0
-          # 79 个 gl 入口必须真实存在于 libGLESv2 里（这是 ANGLE 编出来的东西）
-          SYMS=$(nm -gU "$GLESV2" | awk '{print $NF}')
-          for sym in \
-            _glActiveTexture _glAttachShader _glBeginQuery _glBindBuffer _glBindFramebuffer \
-            _glBindRenderbuffer _glBindTexture _glBindVertexArray _glBlendEquationSeparate \
-            _glBlendFunc _glBlendFuncSeparate _glBlitFramebuffer _glBufferData _glBufferSubData \
-            _glClear _glClearColor _glClearDepthf _glClearStencil _glColorMask _glCompileShader \
-            _glCopyTexImage2D _glCreateProgram _glCreateShader _glCullFace _glDeleteFramebuffers \
-            _glDeleteRenderbuffers _glDeleteTextures _glDepthFunc _glDisable \
-            _glDisableVertexAttribArray _glDrawElements _glDrawElementsInstanced _glEnable \
-            _glEnableVertexAttribArray _glEndQuery _glFramebufferRenderbuffer \
-            _glFramebufferTexture2D _glFrontFace _glGenBuffers _glGenFramebuffers _glGenQueries \
-            _glGenRenderbuffers _glGenTextures _glGenVertexArrays _glGenerateMipmap \
-            _glGetAttribLocation _glGetError _glGetIntegerv _glGetProgramInfoLog _glGetProgramiv \
-            _glGetShaderInfoLog _glGetShaderiv _glGetUniformLocation _glLinkProgram _glPixelStorei \
-            _glReadPixels _glRenderbufferStorageMultisample _glScissor _glShaderSource \
-            _glStencilFuncSeparate _glStencilMaskSeparate _glStencilOpSeparate _glTexImage2D \
-            _glTexParameteri _glTexSubImage2D _glUniform1fv _glUniform1i _glUniform1iv \
-            _glUniform2fv _glUniform2iv _glUniform3fv _glUniform3iv _glUniform4fv _glUniform4iv \
-            _glUniformMatrix4fv _glUseProgram _glVertexAttribDivisor _glVertexAttribPointer _glViewport
-          do
-            printf '%s\n' "$SYMS" | grep -qx "$sym" || { echo "libGLESv2 缺 $sym"; MISSING=$((MISSING + 1)); }
-          done
 
-          # shim 必须导出 EAGL 类，且必须 re-export 两个 ANGLE framework
+          echo "===== 1. bin 头部与解压后大小 ====="
+          python3 - "$BIN" <<'PYEOF'
+          import struct, sys, zlib
+          d = open(sys.argv[1], 'rb').read()
+          assert d[:4] == b'AGLS', '魔数不对'
+          ver, len0 = struct.unpack_from('<II', d, 4)
+          assert ver == 1, '版本不对 %d' % ver
+          off1 = 12 + len0
+          len1, = struct.unpack_from('<I', d, off1)
+          egl  = zlib.decompress(d[12:off1])
+          gles = zlib.decompress(d[off1+4:off1+4+len1])
+          print('  libEGL    %8d 字节, Mach-O 魔数 %s' % (len(egl),  egl[:4].hex()))
+          print('  libGLESv2 %8d 字节, Mach-O 魔数 %s' % (len(gles), gles[:4].hex()))
+          assert egl[:4]  == b'\xcf\xfa\xed\xfe', 'libEGL 不是 arm64 Mach-O'
+          assert gles[:4] == b'\xcf\xfa\xed\xfe', 'libGLESv2 不是 arm64 Mach-O'
+          print('  合计未压缩 %.2f MB' % ((len(egl)+len(gles))/1048576.0))
+          PYEOF
+
+          echo "===== 2. shim 必须导出 EAGL 类 ====="
           SHIM_SYMS=$(nm -gU "$SHIM" | awk '{print $NF}')
-          for extra in '_OBJC_CLASS_$_EAGLContext' '_OBJC_CLASS_$_EAGLSharegroup' '_EAGLGetVersion'; do
-            printf '%s\n' "$SHIM_SYMS" | grep -qx "$extra" || { echo "OpenGLES 缺 $extra"; MISSING=$((MISSING + 1)); }
+          for s in '_OBJC_CLASS_$_EAGLContext' '_OBJC_CLASS_$_EAGLSharegroup'; do
+            printf '%s\n' "$SHIM_SYMS" | grep -qx "$s" && echo "  [ok] $s" \
+              || { echo "  [缺] $s"; MISSING=$((MISSING+1)); }
           done
 
-          REEXP=$(otool -l "$SHIM" | grep -c "LC_REEXPORT_DYLIB" || true)
-          echo "LC_REEXPORT_DYLIB 条数: $REEXP（应为 2）"
-          test "$REEXP" -ge 2 || { echo "OpenGLES 没有 re-export ANGLE，Phira 会 symbol not found"; MISSING=$((MISSING + 1)); }
+          echo "===== 3. __interpose 表必须存在且条目数 = 79 ====="
+          python3 - "$SHIM" <<'PYEOF'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read()
+          assert struct.unpack_from('<I', d, 0)[0] == 0xFEEDFACF, '不是 64 位 Mach-O'
+          ncmds, sizeofcmds = struct.unpack_from('<II', d, 16)
+          off = 32
+          found = 0
+          for _ in range(ncmds):
+              cmd, cs = struct.unpack_from('<II', d, off)
+              if cmd == 0x19:                       # LC_SEGMENT_64
+                  seg = d[off+8:off+24].split(b'\x00')[0].decode()
+                  nsects, = struct.unpack_from('<I', d, off+64)
+                  so = off + 72
+                  for _ in range(nsects):
+                      sn = d[so:so+16].split(b'\x00')[0].decode()
+                      size, = struct.unpack_from('<Q', d, so+40)
+                      if sn == '__interpose':
+                          found = size // 16            # 每条 2 个指针
+                          print('  %s,__interpose  %d 字节 -> %d 条' % (seg, size, found))
+                      so += 80
+              off += cs
+          assert found > 0, 'shim 里没有 __interpose 段'
+          assert found == 79, '__interpose 应为 79 条，实际 %d 条' % found
+          print('  [ok] 79 条 interpose 对')
+          PYEOF
 
-          echo "--- dyld 视角的导出（前 20 条）---"
-          dyld_info -exports "$SHIM" 2>/dev/null | head -20 || true
+          echo "===== 4. shim 依赖必须包含 OpenGLES 与 libz ====="
+          DEPS=$(otool -L "$SHIM")
+          printf '%s\n' "$DEPS" | grep -q 'OpenGLES' && echo "  [ok] 链了 OpenGLES" \
+            || { echo "  [缺] 没链 OpenGLES，interpose 表拿不到原符号地址"; MISSING=$((MISSING+1)); }
+          printf '%s\n' "$DEPS" | grep -q 'libz' && echo "  [ok] 链了 libz" \
+            || { echo "  [缺] 没链 libz"; MISSING=$((MISSING+1)); }
 
-          echo "缺失 $MISSING 个"
+          echo "===== 5. install_name 必须是 /annibale/lib/ ====="
+          printf '%s\n' "$DEPS" | head -1 | grep -q '/annibale/lib/libannibale-gles.dylib' \
+            && echo "  [ok] install_name 正确" \
+            || { echo "  [错] install_name 不对: $(printf '%s\n' "$DEPS" | head -1)"; MISSING=$((MISSING+1)); }
+
+          echo "===== 6. 体积预算（系统盘空闲 1.14 MiB）====="
+          SZ_SHIM=$(stat -f%z "$SHIM")
+          SZ_BIN=$(stat -f%z "$BIN")
+          TOTAL=$((SZ_SHIM + SZ_BIN))
+          printf "  shim %8d 字节\n  bin  %8d 字节\n  合计 %8d 字节 (%.2f MiB)\n" \
+                 "$SZ_SHIM" "$SZ_BIN" "$TOTAL" "$(echo "scale=4; $TOTAL/1048576" | bc)"
+          if [ "$TOTAL" -gt 1195376 ]; then
+            echo "  [超] 超过 1.14 MiB 空闲，塞不进 root.apfs"
+            MISSING=$((MISSING+1))
+          else
+            echo "  [ok] 放得下"
+          fi
+
+          echo
+          echo "缺失/异常项：$MISSING"
           test "$MISSING" -eq 0
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: OpenGLES-dylib-ios-arm64
-          path: Frameworks.tgz
+          name: annibale-gles
+          path: |
+            pkg/libannibale-gles.dylib
+            pkg/annibale-gles.bin
           if-no-files-found: error
 
       - name: 失败时收集诊断信息
@@ -269,10 +312,12 @@ jobs:
           {
             echo "===== gn args ====="
             cat "$HOME/angle/out/ios/args.gn" 2>/dev/null || true
-            echo "===== 已同步的目录 ====="
-            ls -d "$HOME"/angle/build "$HOME"/angle/buildtools "$HOME"/angle/third_party 2>/dev/null || true
-            echo "===== 静态库 ====="
-            ls -lh "$HOME"/angle/out/ios/*.a 2>/dev/null || true
+            echo "===== ANGLE 产物 ====="
+            ls -lh "$HOME"/angle/out/ios/*.framework/lib* 2>/dev/null || true
+            echo "===== pkg ====="
+            ls -l "$GITHUB_WORKSPACE"/pkg 2>/dev/null || true
+            echo "===== interpose 头行数 ====="
+            wc -l "$GITHUB_WORKSPACE/interpose_gen.h" 2>/dev/null || true
           } > "$GITHUB_WORKSPACE/diagnostics.txt" 2>&1
           cat "$GITHUB_WORKSPACE/diagnostics.txt"
 
