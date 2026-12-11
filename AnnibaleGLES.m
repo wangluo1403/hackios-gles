@@ -925,7 +925,11 @@ static void attachDisplayLayer(GLESState *st, id drawable, id surface,
         }
         st->displayLayer = (void *)CFBridgingRetain(layer);
         // 尺寸用点（frame），contents 是像素，靠 contentsScale 对齐
-        CGRect frame = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
+        CGRect frame;
+        frame.origin.x = 0;
+        frame.origin.y = 0;
+        frame.size.width = (CGFloat)w;
+        frame.size.height = (CGFloat)h;
         ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), frame);
         ((void (*)(id, SEL, CGFloat))objc_msgSend)(layer, sel_registerName("setContentsScale:"), scale);
         // resize：IOSurface 的像素尺寸 = bounds * scale，和层严丝合缝
