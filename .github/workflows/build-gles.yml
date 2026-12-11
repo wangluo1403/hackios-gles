@@ -245,9 +245,19 @@ jobs:
           # 必须打 FAT(arm64+arm64e) + ad-hoc 签名：
           # 系统进程（SpringBoard/audiomxd…）是 arm64e，Phira 是 arm64。
           # dyld 对架构不符或未签名的注入 dylib 静默拒载（0 日志）。
+          # arm64e 必须关掉 ptrauth 间接调用：shim 里所有 GL/EGL 入口都是
+          # dlsym 拿到的裸指针，存在函数指针类型的全局变量里。clang 对
+          # "void* → 函数指针" 这种赋值**不会**补 paciza（实测产物里 12 个
+          # EGL 指针的 str 前面一条 paciza 都没有），而调用侧却编成了
+          # blraaz/braaz。认证必然失败 → 跳到垃圾地址 → 首次 eglGetPlatformDisplay
+          # 就 SIGSEGV（崩溃日志里 faulting frame 是 ?+0，angleDisplay +116，
+          # 正好是 blraaz 的下一条）。
+          # -fno-ptrauth-calls 让调用侧退回普通 blr/br，与裸指针配套。
           for ARCH in arm64 arm64e; do
+            PTRAUTH=""
+            if [ "$ARCH" = "arm64e" ]; then PTRAUTH="-fno-ptrauth-calls"; fi
             clang -arch "$ARCH" -miphoneos-version-min=15.0 \
-                  -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib \
+                  -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib $PTRAUTH \
                   -o "$PKG/shim-$ARCH.dylib" \
                   "$GITHUB_WORKSPACE/AnnibaleGLES.m" \
                   -framework Foundation -framework OpenGLES -lz \

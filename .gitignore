@@ -17,4 +17,5 @@ Thumbs.db
 _ipa_work/
 libEGL.dylib
 libGLESv2.dylib
-annibale-gles.bin
+# annibale-gles.bin 故意入库：它是 iOS 版 ANGLE 的压缩包（1.5 MB），
+# 留着它 CI 就能跳过 20 分钟的 ANGLE 编译（工作流里 need=0 的快路径）。
