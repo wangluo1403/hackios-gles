@@ -250,12 +250,12 @@ jobs:
           print('  合计未压缩 %.2f MB' % ((len(egl)+len(gles))/1048576.0))
           PYEOF
 
-          echo "===== 2. shim 必须导出 EAGL 类 ====="
-          SHIM_SYMS=$(nm -gU "$SHIM" | awk '{print $NF}')
-          for s in '_OBJC_CLASS_$_EAGLContext' '_OBJC_CLASS_$_EAGLSharegroup'; do
-            printf '%s\n' "$SHIM_SYMS" | grep -qx "$s" && echo "  [ok] $s" \
-              || { echo "  [缺] $s"; MISSING=$((MISSING+1)); }
-          done
+          echo "===== 2. shim 用 objc_getClass 拿系统类，验证不导出也不导入 EAGL 符号 ====="
+          if nm -u "$SHIM" | grep -q '_OBJC_CLASS_\$_EAGL'; then
+            echo "  [错] shim 意外导入了 EAGL 符号（应走 objc_getClass 动态解析）"; MISSING=$((MISSING+1))
+          else
+            echo "  [ok] 无 EAGL 静态导入，运行时 objc_getClass 解析"
+          fi
 
           echo "===== 3. __interpose 表必须存在且条目数 = 79 ====="
           python3 - "$SHIM" <<'PYEOF'
@@ -292,18 +292,19 @@ jobs:
             || { echo "  [缺] 没链 libz"; MISSING=$((MISSING+1)); }
 
           echo "===== 5. install_name 必须是 /annibale/lib/ ====="
-          printf '%s\n' "$DEPS" | head -1 | grep -q '/annibale/lib/libannibale-gles.dylib' \
+          INAME=$(printf '%s\n' "$DEPS" | sed -n 2p)
+          printf '%s\n' "$INAME" | grep -q '/annibale/lib/libannibale-gles.dylib' \
             && echo "  [ok] install_name 正确" \
-            || { echo "  [错] install_name 不对: $(printf '%s\n' "$DEPS" | head -1)"; MISSING=$((MISSING+1)); }
+            || { echo "  [错] install_name 不对: $INAME"; MISSING=$((MISSING+1)); }
 
-          echo "===== 6. 体积预算（系统盘空闲 1.14 MiB）====="
+          echo "===== 6. 体积预算（root.apfs 扩到 6656 块 = 26 MiB，余量约 5 MiB）====="
           SZ_SHIM=$(stat -f%z "$SHIM")
           SZ_BIN=$(stat -f%z "$BIN")
           TOTAL=$((SZ_SHIM + SZ_BIN))
           printf "  shim %8d 字节\n  bin  %8d 字节\n  合计 %8d 字节 (%.2f MiB)\n" \
                  "$SZ_SHIM" "$SZ_BIN" "$TOTAL" "$(echo "scale=4; $TOTAL/1048576" | bc)"
-          if [ "$TOTAL" -gt 1195376 ]; then
-            echo "  [超] 超过 1.14 MiB 空闲，塞不进 root.apfs"
+          if [ "$TOTAL" -gt 5242880 ]; then
+            echo "  [超] 超过 5 MiB，root.apfs 扩容后也放不下"
             MISSING=$((MISSING+1))
           else
             echo "  [ok] 放得下"
