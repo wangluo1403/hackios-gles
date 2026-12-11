@@ -12,3 +12,8 @@ depot_tools/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# IPA 打包中间目录
+_ipa_work/
+libEGL.dylib
+libGLESv2.dylib

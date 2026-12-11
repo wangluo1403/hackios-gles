@@ -17,6 +17,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import zipfile
 
 DYLIB_NAME = "ag.dylib"
@@ -102,10 +103,10 @@ def main():
         if not os.path.isfile(f):
             raise SystemExit("缺文件: %s" % f)
 
-    work = os.path.join(here, "_ipa_work")
-    if os.path.isdir(work):
-        shutil.rmtree(work)
-    os.makedirs(work)
+    # 中间目录放系统临时区：解包后的 Phira 有 40 MB 上下，
+    # 落在仓库里会被 git add -A 顺手提交进去。
+    work = tempfile.mkdtemp(prefix="phira-ipa-")
+    print("工作目录 %s" % work)
 
     print("解包 %s" % os.path.basename(src))
     with zipfile.ZipFile(src) as z:
@@ -164,6 +165,7 @@ def main():
                 z.write(full, rel)
     print("完成: %.1f MB" % (os.path.getsize(out) / 1048576.0))
     print("changed=%s" % changed)
+    shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
