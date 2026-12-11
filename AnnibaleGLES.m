@@ -193,6 +193,10 @@ static char gGlesDir[512];
 static char gGlesEGL[1152];
 static char gGlesGLESv2[1152];
 static char gGlesLog[576];
+// 日志目录多路：沙盒 App 只有 $HOME 可写，平台进程几条路都行。
+// 每条可写的都写一份，任意一条能读回来就够了。
+static char gLogDirs[4][512];
+static int  gLogDirCount = 0;
 // 1 = libEGL/libGLESv2 直接从 app bundle 的 Frameworks 加载（沙盒 App 走这条，
 // 因为 /annibale/lib 在容器外，读不到也不需要读）。
 static int  gBundleMode = 0;
@@ -235,19 +239,34 @@ static void glesPaths(void) {
         return;
     }
     const char *home = getenv("HOME");
-    if (home != NULL && home[0] == '/') {
-        char cand[512];
-        int m = snprintf(cand, sizeof(cand), "%s/Library/Caches/annibale-gles", home);
-        if (m > 0 && (size_t)m < sizeof(cand)) {
-            mkdirP(cand);
-            if (dirWritable(cand)) {
-                memcpy(gGlesDir, cand, (size_t)m + 1);
-            }
+    const char *tmp  = getenv("TMPDIR");
+    char cand[512];
+    for (int i = 0; i < 4 && gLogDirCount < 4; i++) {
+        int m = -1;
+        if (i == 0 && home != NULL && home[0] == '/') {
+            m = snprintf(cand, sizeof(cand), "%s/Library/Caches/annibale-gles", home);
+        } else if (i == 1 && tmp != NULL && tmp[0] == '/') {
+            m = snprintf(cand, sizeof(cand), "%s/annibale-gles", tmp);
+        } else if (i == 2) {
+            m = snprintf(cand, sizeof(cand), "/private/var/tmp/annibale-gles");
+        } else if (i == 3) {
+            m = snprintf(cand, sizeof(cand), "/private/var/tmp/ipa/annibale-gles");
+        }
+        if (m <= 0 || (size_t)m >= sizeof(cand)) {
+            continue;
+        }
+        mkdirP(cand);
+        if (!dirWritable(cand)) {
+            continue;
+        }
+        memcpy(gLogDirs[gLogDirCount], cand, (size_t)m + 1);
+        gLogDirCount++;
+        if (gGlesDir[0] == '\0') {
+            memcpy(gGlesDir, cand, (size_t)m + 1);
         }
     }
     if (gGlesDir[0] == '\0') {
         const char *fb = "/private/var/tmp/annibale-gles";
-        mkdirP(fb);
         memcpy(gGlesDir, fb, strlen(fb) + 1);
     }
     snprintf(gGlesLog, sizeof(gGlesLog), "%s/status.log", gGlesDir);
@@ -295,14 +314,22 @@ static void aglog_write(const char *fmt, ...) {
     fflush(stderr);
     NSLog(@"[AGLES] %s", buf);
     glesPaths();
-    static int fd = -2;
-    if (fd == -2) {
-        fd = open(gGlesLog, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    static int fds[4] = { -2, -2, -2, -2 };
+    char line[1152];
+    int m = snprintf(line, sizeof(line), "[AGLES %d] %s\n", (int)getpid(), buf);
+    if (m <= 0) {
+        return;
     }
-    if (fd >= 0) {
-        char line[1152];
-        int m = snprintf(line, sizeof(line), "[AGLES %d] %s\n", (int)getpid(), buf);
-        if (m > 0) (void)write(fd, line, (size_t)m);
+    for (int i = 0; i < gLogDirCount && i < 4; i++) {
+        if (fds[i] == -2) {
+            char p[576];
+            int k = snprintf(p, sizeof(p), "%s/status.log", gLogDirs[i]);
+            fds[i] = (k > 0 && (size_t)k < sizeof(p))
+                     ? open(p, O_WRONLY | O_APPEND | O_CREAT, 0644) : -1;
+        }
+        if (fds[i] >= 0) {
+            (void)write(fds[i], line, (size_t)m);
+        }
     }
 }
 #define AGLOG(fmt, ...) aglog_write(fmt, ##__VA_ARGS__)
@@ -474,6 +501,53 @@ static int unpackAngle(void) {
 
 // 打开 ANGLE 的两个库并填 EGL 入口。
 // RTLD_GLOBAL 是必需的：libGLESv2 依赖 libEGL 里的符号，局部作用域下解析不到。
+// ---------------------------------------------------------------------------
+// 拦 dlopen：ANGLE 的 libEGL 在运行时自己去 dlopen libGLESv2
+//
+// 反汇编 libEGL 的入口看得很清楚：
+//     eglGetPlatformDisplay:
+//         bl   <LoadLib("libGLESv2")>      ; 只在第一次执行，成功才置标志位
+//         ldr  x3, [__common + 0x140]      ; 入口函数表
+//         br   x3                          ; 尾调用
+// 而 LoadLib 自己拼路径（<exedir>/Frameworks/…），拼不中或 dlopen 被拒就返回
+// NULL，此时它只往 stderr 打一行 "Error loading EGL entry points" 并把入口表
+// 留成全零 —— 接下来每个 egl* 入口都是 "br 0"。因为是尾调用，崩溃栈里连
+// libEGL 的帧都不会出现，只看到我们 angleDisplay 的返回地址（已用崩溃日志
+// 与反汇编对上）。
+//
+// 我们自己的 dlopen 明明成功，它自己拼的路径却失败，所以直接把所有提到
+// libGLESv2 的请求改写成已验证可用的绝对路径，绕开它的路径推导。
+// ---------------------------------------------------------------------------
+static void *(*gRealDlopen)(const char *, int) = NULL;
+
+static void *repl_dlopen(const char *path, int mode) {
+    if (gRealDlopen == NULL) {
+        gRealDlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    }
+    if (gRealDlopen == NULL) {
+        return NULL;
+    }
+    if (path != NULL && gGlesGLESv2[0] != '\0' && strstr(path, "libGLESv2") != NULL) {
+        void *h = gRealDlopen(gGlesGLESv2, mode);
+        AGLOG("[DLOPEN] \"%s\" -> 改用 %s (h=%p)", path, gGlesGLESv2, h);
+        if (h != NULL) {
+            return h;
+        }
+    }
+    void *h = gRealDlopen(path, mode);
+    if (path != NULL && strstr(path, "libGLES") != NULL) {
+        AGLOG("[DLOPEN] \"%s\" mode=%d -> %p", path, mode, h);
+    }
+    return h;
+}
+
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} _interpose_dlopen __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)repl_dlopen, (const void *)dlopen
+};
+
 static int loadAngle(void) {
     if (gAngleGLES != NULL) {
         return 1;
@@ -482,14 +556,16 @@ static int loadAngle(void) {
         return 0;
     }
 
-    gAngleEGL = dlopen(gGlesEGL, RTLD_NOW | RTLD_GLOBAL);
-    if (gAngleEGL == NULL) {
-        AGLOG("dlopen libEGL 失败: %s", dlerror());
-        return 0;
-    }
+    // 顺序很重要：先把 libGLESv2 装进全局命名空间，libEGL 内部再去
+    // dlopen 同一个文件时 dyld 直接返回已有 handle，不必重走它的路径推导。
     gAngleGLES = dlopen(gGlesGLESv2, RTLD_NOW | RTLD_GLOBAL);
     if (gAngleGLES == NULL) {
         AGLOG("dlopen libGLESv2 失败: %s", dlerror());
+        return 0;
+    }
+    gAngleEGL = dlopen(gGlesEGL, RTLD_NOW | RTLD_GLOBAL);
+    if (gAngleEGL == NULL) {
+        AGLOG("dlopen libEGL 失败: %s", dlerror());
         return 0;
     }
 
@@ -1255,6 +1331,22 @@ static void annibaleGLESInit(void) {
     // 主二进制里又链了 bundle 内的 ag.dylib —— 路径不同，dyld 不会去重，
     // 于是两套 interpose 表互相覆盖，行为随机。用 pid 标记文件把第二份挡掉。
     glesPaths();
+
+    // 把 stderr 接到日志文件：沙盒 App 的 stderr 是 /dev/null，而 ANGLE 的
+    // 加载失败、EGL 错误全靠 fprintf(stderr) 汇报，看不见就只能靠猜。
+    // 必须在 loadAngle 之前做。
+    if (gLogDirCount > 0) {
+        char ep[576];
+        int k = snprintf(ep, sizeof(ep), "%s/stderr.log", gLogDirs[0]);
+        if (k > 0 && (size_t)k < sizeof(ep)) {
+            int fd = open(ep, O_WRONLY | O_APPEND | O_CREAT, 0644);
+            if (fd >= 0) {
+                (void)dup2(fd, STDERR_FILENO);
+                close(fd);
+            }
+        }
+    }
+
     if (gGlesDir[0] != '\0') {
         char mark[640];
         snprintf(mark, sizeof(mark), "%s/.inst-%d", gGlesDir, (int)getpid());
@@ -1273,8 +1365,8 @@ static void annibaleGLESInit(void) {
         return;
     }
 
-    AGLOG("shim r6 构建于 %s %s 进程 %s bundle=%d dir=%s", __DATE__, __TIME__,
-          getprogname(), gBundleMode, gGlesDir);
+    AGLOG("shim r8 构建于 %s %s 进程 %s bundle=%d logs=%d dir=%s", __DATE__, __TIME__,
+          getprogname(), gBundleMode, gLogDirCount, gGlesDir);
     if (!loadAngle()) {
         AGLOG("ANGLE 不可用，GLES 保持原样（应用会黑屏）");
         return;
