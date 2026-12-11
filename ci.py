@@ -188,7 +188,8 @@ def fetch_artifact(dest_dir=HERE):
     zp = os.path.join(dest_dir, "_artifact.zip")
     curl(API + repo_path("/actions/artifacts/%d/zip" % art["id"]), out=zp, auth=True)
 
-    want = ("libannibale-gles.dylib", "annibale-gles.bin")
+    want = ("libannibale-gles.dylib", "annibale-gles.bin",
+            "libEGL.dylib", "libGLESv2.dylib")
     got = {}
     with zipfile.ZipFile(zp) as z:
         for name in z.namelist():

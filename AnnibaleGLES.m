@@ -190,9 +190,12 @@ static void *gAngleEGL = NULL;    // libEGL handle
 // ANGLE 的两个 dylib 也必须解到这个目录再 dlopen：dlopen 读文件同样受沙盒约束。
 // ---------------------------------------------------------------------------
 static char gGlesDir[512];
-static char gGlesEGL[576];
-static char gGlesGLESv2[576];
+static char gGlesEGL[1152];
+static char gGlesGLESv2[1152];
 static char gGlesLog[576];
+// 1 = libEGL/libGLESv2 直接从 app bundle 的 Frameworks 加载（沙盒 App 走这条，
+// 因为 /annibale/lib 在容器外，读不到也不需要读）。
+static int  gBundleMode = 0;
 
 // 逐级 mkdir（父目录不存在时 mkdir 会 ENOENT）
 static void mkdirP(const char *path) {
@@ -247,9 +250,32 @@ static void glesPaths(void) {
         mkdirP(fb);
         memcpy(gGlesDir, fb, strlen(fb) + 1);
     }
+    snprintf(gGlesLog, sizeof(gGlesLog), "%s/status.log", gGlesDir);
+
+    // 库的来源分两种进程：
+    //   平台进程（SpringBoard 等）—— 非沙盒，直接读 /annibale/lib 下的压缩包解压；
+    //   沙盒 App（Phira 等）—— 容器外一律读不到，所以 ANGLE 两个 dylib 预先
+    //   放在 App.app/Frameworks 里，这里按可执行文件位置拼绝对路径直接用。
+    //   这也是唯一可靠的办法：dlopen 的路径解析同样受沙盒约束。
+    char exe[1024];
+    uint32_t exeLen = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &exeLen) == 0) {
+        char *slash = strrchr(exe, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            char cand[1152];
+            int m = snprintf(cand, sizeof(cand), "%s/Frameworks/libGLESv2.dylib", exe);
+            if (m > 0 && (size_t)m < sizeof(cand) && access(cand, R_OK) == 0) {
+                snprintf(gGlesEGL, sizeof(gGlesEGL), "%s/Frameworks/libEGL.dylib", exe);
+                snprintf(gGlesGLESv2, sizeof(gGlesGLESv2), "%s/Frameworks/libGLESv2.dylib", exe);
+                gBundleMode = 1;
+                return;
+            }
+        }
+    }
+
     snprintf(gGlesEGL, sizeof(gGlesEGL), "%s/libEGL.dylib", gGlesDir);
     snprintf(gGlesGLESv2, sizeof(gGlesGLESv2), "%s/libGLESv2.dylib", gGlesDir);
-    snprintf(gGlesLog, sizeof(gGlesLog), "%s/status.log", gGlesDir);
 }
 
 // 三条通道一起打：
@@ -391,6 +417,10 @@ static int inflateTo(const unsigned char *src, size_t srcLen, const char *destPa
 // 把 annibale-gles.bin 解到 /private/var/tmp/annibale-gles/。
 // 已存在且大小匹配就跳过（同一次开机里多个进程注入时不重复解压）。
 static int unpackAngle(void) {
+    // bundle 模式：两个 dylib 已经是实体文件，没有解压这一步
+    if (gBundleMode) {
+        return 1;
+    }
     unsigned char *blob = NULL;
     size_t blobLen = 0;
     if (!readWholeFile(GLES_BIN, &blob, &blobLen)) {
@@ -1220,6 +1250,22 @@ static void annibaleGLESInit(void) {
     // 与门控无关）。只注入少数命名进程时日志量可忽略。
     AGLOG("load probe in %s pid=%d", getprogname(), (int)getpid());
 
+    // 同一个进程里只允许一份 shim 生效。
+    // App 可能同时被两条路加载：inject.conf 指向系统卷的 libannibale-gles.dylib，
+    // 主二进制里又链了 bundle 内的 ag.dylib —— 路径不同，dyld 不会去重，
+    // 于是两套 interpose 表互相覆盖，行为随机。用 pid 标记文件把第二份挡掉。
+    glesPaths();
+    if (gGlesDir[0] != '\0') {
+        char mark[640];
+        snprintf(mark, sizeof(mark), "%s/.inst-%d", gGlesDir, (int)getpid());
+        int fd = open(mark, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd < 0) {
+            AGLOG("本进程已有 shim 实例，跳过第二份");
+            return;
+        }
+        close(fd);
+    }
+
     // 只有真正用 GLES 的进程才值得付解压的代价。注入是全局的（inject.conf），
     // 但绝大多数进程根本不碰 GL，不能让它为一次 50 ms 的解压买单。
     if (!mainExecutableLinksGLES()) {
@@ -1227,8 +1273,8 @@ static void annibaleGLESInit(void) {
         return;
     }
 
-    AGLOG("shim r4 构建于 %s %s 进程 %s dir=%s", __DATE__, __TIME__,
-          getprogname(), gGlesDir);
+    AGLOG("shim r6 构建于 %s %s 进程 %s bundle=%d dir=%s", __DATE__, __TIME__,
+          getprogname(), gBundleMode, gGlesDir);
     if (!loadAngle()) {
         AGLOG("ANGLE 不可用，GLES 保持原样（应用会黑屏）");
         return;
